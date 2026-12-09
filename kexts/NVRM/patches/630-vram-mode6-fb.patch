@@ -1,0 +1,819 @@
+--- a/kexts/NVRMFB/fb/nvrm-fb.cpp
++++ b/kexts/NVRMFB/fb/nvrm-fb.cpp
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "../nvrm_off.h"
++#include "../nvrm_gpuva_abi.h"
+ #include <IOKit/graphics/IOGraphicsTypes.h>
+ #ifndef detailedTimingModeID
+ #define detailedTimingModeID __reservedA[0]
+@@ -287,6 +288,14 @@
+ // The internal panel's handler, for debug.nvrmfb_backlight_restore. Set by publishBacklight once the handler is
+ // registered, cleared by stop() before the handler is released; read and retained under gBacklightLock.
+ static IOLock *gBacklightLock = nullptr;
++// 2026-12-08: why the internal panel has no brightness control. publishBacklight() gives up in two places and
++// both are invisible without a serial console; these four numbers say which one it was.
++static volatile SInt32 gBlNvkmsRc = 0;   // callPlatformFunction("NVRMBacklight") result (0 = NVKMS has a backlight)
++static volatile SInt32 gBlDpcd701 = -1;  // eDP DPCD 0x701 (backlight adjust: brightness/ctrl) as raw byte
++static volatile SInt32 gBlDpcd702 = -1;  // DPCD 0x702 (LSB when the panel reports 16-bit control)
++static volatile SInt32 gBlState   = 0;   // 0 = no handler, 1 = via NVKMS, 2 = via eDP AUX, 3 = AUX not offered, 4 = alloc failed, 5 = attach failed
++static volatile SInt32 gBlDpcd702b = -1;  // DPCD 0x702 raw, kept apart so the pair is readable from userland
++
+ static NVRMBacklightHandler *gBacklightHandler = nullptr;
+ static void nvrmBacklightPublishGlobal(NVRMBacklightHandler *h)
+ {
+@@ -327,6 +336,13 @@
+     h->release();
+     return err;
+ }
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_backlight_state, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt32 *)&gBlState,
++          0, "0 = no brightness handler, 1 = through NVKMS, 2 = through eDP AUX DPCD");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_backlight_nvkms_rc, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt32 *)&gBlNvkmsRc,
++          0, "callPlatformFunction(NVRMBacklight) result; 0 means NVKMS registered a backlight");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_backlight_dpcd, CTLFLAG_RD | CTLFLAG_LOCKED,
++          (SInt32 *)&gBlDpcd701, 0, "eDP DPCD 0x701<<8 | 0x702 as read for the AUX fallback (-1 = not read)");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_backlight_dpcd2, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt32 *)&gBlDpcd702b, 0, "eDP DPCD 0x702 raw (-1 = not read)");
+ SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_backlight_restore, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+             nvrmfbBacklightRestoreSysctl, "I", "restore a saved panel brightness (0..65535) before the user has moved it this boot");
+ const OSSymbol *NVRMBacklightHandler::sBrightnessProbe = nullptr;
+@@ -603,6 +619,7 @@
+     NvU64 fVtFbBase = 0, fVtFbSize = 0;
+     void *fUserPhys = nullptr;
+     IOService *fPciNub = nullptr;
++    IOService *fNvrmNub = nullptr;   // NVRM nub (provider): platform functions include the GPU-VA ABI
+     IOService *pciNub();
+     IOMemoryDescriptor *fBarMem = nullptr; IOMemoryMap *fBarMap = nullptr;
+     void *fBarKva = nullptr; NvU64 fBarLen = 0;
+@@ -669,6 +686,13 @@
+     // The scanout and cursor bytes this head mapped into BAR1 (video memory only), counted once into gVramDisplayBytes.
+     NvU64 fScanoutBarBytes = 0, fCursorBarBytes = 0;
+     unsigned fModeSwitches = 0, fValidateCalls = 0, fValidateOk = 0;
++    // 2026-12-09: opening System Settings -> Displays made DisplaysExt spin at ~200% CPU because every published
++    // timing cost a full NVKMS validateDisplayMode round trip (~125 modes, repeated on each refresh). Rasters repeat
++    // (one 3840x2160 raster at 50/60/152), so cache the kapi answer per raster; the cache dies with the flip epoch.
++    struct { UInt32 h, v, ht, vt, pclk; } fValKey[128] = {};
++    UInt8 fValRes[128] = {};
++    unsigned fValN = 0;
++    UInt64 fValEpoch = ~(UInt64)0;
+     bool fBootInDT = false;
+     bool fKmsModesLogged = false;   // the per-mode NVKMS listing is printed once, on the first enumeration
+     int dtIndex(IODisplayModeID id) const;
+@@ -780,6 +804,11 @@
+     unsigned fBarPaints = 0;
+     thread_call_t fHeadProbe = nullptr; unsigned fProbeStep = 0;
+     static void headProbeFire(thread_call_param_t p0, thread_call_param_t);
++    // 2026-12-09 experiment: nvfbforcew / nvfbforcehz switch this framebuffer to a given raster+rate once, a few
++    // seconds after start. It exists so the DSC decision can be read at 4K@152 without a console user.
++    static void forceModeFire(thread_call_param_t p0, thread_call_param_t);
++    thread_call_t fForceCall = nullptr;
++    UInt32 fForceW = 0, fForceHz = 0;
+     bool setHeadActive(bool active);
+     static void sampleFire(thread_call_param_t p0, thread_call_param_t);
+     static void vblFire(thread_call_param_t p0, thread_call_param_t);
+@@ -2268,6 +2297,26 @@
+ // 1 = at 143 Hz and above a latch setting of 1 is run as 2 (see nvrmFlipLatchMode); 0 keeps the synchronous wait at any rate.
+ static int gFlipLatchAuto = 1;
+ static int gFlipLatchWaits = 0, gFlipLatchTimeouts = 0, gFlipLatchMaxUs = 0, gFlipLatchLate = 0;
++// 2026-12-09: why a flip was refused, readable through sysctl (FBLOG does not reach the unified log).
++static int gSetModeCalls = 0, gSetModeOk = 0, gSetModeErr = 0, gSetModeUnsup = 0, gSetModeTimeout = 0, gSetModeNoIndex = 0;
++static int gValKapiCalls = 0, gValKapiHits = 0;
++static int gFlipOk = 0, gFlipFaultCleared = 0, gFlipRejGate = 0, gFlipRejSize = 0, gFlipRejSysmem = 0, gFlipRejHw = 0, gFlipRejMode = 0, gFlipRejSlot = 0;
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_setmode_calls, CTLFLAG_RD | CTLFLAG_LOCKED, &gSetModeCalls, 0, "setDisplayMode calls");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_setmode_ok, CTLFLAG_RD | CTLFLAG_LOCKED, &gSetModeOk, 0, "setDisplayMode success");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_setmode_err, CTLFLAG_RD | CTLFLAG_LOCKED, &gSetModeErr, 0, "setDisplayMode error");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_setmode_unsup, CTLFLAG_RD | CTLFLAG_LOCKED, &gSetModeUnsup, 0, "setDisplayMode rejected (mode not ours / depth)");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_setmode_timeout, CTLFLAG_RD | CTLFLAG_LOCKED, &gSetModeTimeout, 0, "setDisplayMode refused: mode gate busy");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_setmode_noindex, CTLFLAG_RD | CTLFLAG_LOCKED, &gSetModeNoIndex, 0, "setDisplayMode: dtIndex lookup failed");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_val_kapi_calls, CTLFLAG_RD | CTLFLAG_LOCKED, &gValKapiCalls, 0, "validateDetailedTiming: NVKMS validate round trips");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_val_kapi_hits, CTLFLAG_RD | CTLFLAG_LOCKED, &gValKapiHits, 0, "validateDetailedTiming: answers served from the raster cache");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_ok, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipOk, 0, "flipToMemory accepted");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_fault_cleared, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipFaultCleared, 0, "submission faults cleared by a successful mode set");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_rej_gate, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipRejGate, 0, "refused: gate/fault");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_rej_size, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipRejSize, 0, "refused: bad size/pitch");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_rej_sysmem, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipRejSysmem, 0, "refused: system-memory surface");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_rej_hw, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipRejHw, 0, "refused: no kms/device/surface");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_rej_mode, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipRejMode, 0, "refused: size does not match the mode");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_rej_slot, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipRejSlot, 0, "refused: no cache slot");
+ // gFlipLatch == 2 (opt in): priorFlipState() at the head of the next submit verifies the flip instead of this submit
+ // waiting for it. The wait costs half a refresh period on the present path (2.08 ms of a 4.17 ms 240 Hz frame, #300).
+ static int gFlipLatchDeferred = 0;
+@@ -3107,7 +3156,38 @@
+     IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
+     FBLOG("HEAD PROBE: setHeadActive(%u) on head %u -> ok %u rc %d", (unsigned)active, fHead, (unsigned)ok, rc);
+     return ok ? true : false;
++}
++// Runs once, 8 s after start: switch to the raster+rate the boot line asked for, so the DP library's DSC decision
++// can be observed at a mode that needs it. Does nothing if no matching unscaled timing is published.
++void NVRMNVDAFramebuffer::forceModeFire(thread_call_param_t p0, thread_call_param_t)
++{
++    NVRMNVDAFramebuffer *me = (NVRMNVDAFramebuffer *)p0;
++    if (!me || !me->fForceW || !me->fForceHz) return;
++    (void)me->getDisplayModeCount();
++    for (unsigned i = 0; i < me->fNDT; i++) {
++        const IODetailedTimingInformationV2 &d = me->fDT[i];
++        if (d.horizontalScaled || d.verticalScaled || d.horizontalActive != me->fForceW) continue;
++        const UInt64 tot = (UInt64)(d.horizontalActive + d.horizontalBlanking) * (d.verticalActive + d.verticalBlanking);
++        const UInt32 hz = tot ? (UInt32)((d.pixelClock + tot / 2) / tot) : 0;
++        if (hz + 1 < me->fForceHz || hz > me->fForceHz + 1) continue;
++        uint32_t valonly = 0;
++        if (PE_parse_boot_argn("nvfbvalonly", &valonly, sizeof valonly) && valonly) {
++            /* 2026-12-09: validate this one timing and NOTHING else -- no mode change, no batch. The DP library\'s
++             * DSC answer for it lands in debug.nvrm_log (NVKMS "DPLIB modePossible" line). */
++            struct NvKmsKapiDisplayMode m = {}; dtToKapi(&d, &m);
++            const bool ok = me->fKms && me->fKms->validateDisplayMode && me->fKms->validateDisplayMode(me->fDev, me->fDisplay, &m);
++            FBLOG("valonly: fb%u validated %ux%u @%u Hz -> %s (no mode change)", me->fIndex, d.horizontalActive,
++                  d.verticalActive, hz, ok ? "accepted" : "refused");
++            return;
++        }
++        FBLOG("forced mode: fb%u asking for %ux%u @%u Hz (dt 0x%x)", me->fIndex, d.horizontalActive, d.verticalActive, hz,
++              (unsigned)d.detailedTimingModeID);
++        me->setDisplayMode((IODisplayModeID)d.detailedTimingModeID, 0);
++        return;
++    }
++    FBLOG("forced mode: fb%u found no unscaled %u-wide timing near %u Hz -- nothing done", me->fIndex, me->fForceW, me->fForceHz);
+ }
++
+ void NVRMNVDAFramebuffer::headProbeFire(thread_call_param_t p0, thread_call_param_t)
+ {
+     NVRMNVDAFramebuffer *me = (NVRMNVDAFramebuffer *)p0;
+@@ -3228,10 +3308,28 @@
+ // Output colour controls and the HDR / 30-bit switches from the boot line (see gColorBpc); invalid values are ignored. Read once,
+ // and BEFORE kapiInit(): kapiInit publishes the timing range, which offers 10 bits per component only when gTenBit / gHdrOn are
+ // already set. They used to be read after it, so the first framebuffer published 8 bpc whatever the boot line said (#30).
++// 2026-12-08: 4K@152 需要 DSC，而移植层没有 DSC 代码；在 DSC 接通之前用一个上限把模式表压到
++// 链路撑得住的档（nvfbmaxpclk=<MHz>，0/缺省 = 不限制）。
++static UInt32 gMaxPclkHz = 0;
++static SInt64 gMode6Bytes = 0;      // bytes currently granted through mode 6 (VRAM + GPU VA)
++static int gM6Enter = 0, gM6AllocFail = 0, gM6VaFail = 0, gHidpiPublished = 0;
++// 2026-12-09: why the HiDPI variants never reach fDT. Count the path instead of guessing.
++static int gAmrmCalls = 0, gAmrmEarly = 0, gAmrmValid = 0, gAmrmAfterHz = 0;
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_amrm_calls, CTLFLAG_RD | CTLFLAG_LOCKED, &gAmrmCalls, 0, "addKmsRefreshModes calls");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_amrm_early, CTLFLAG_RD | CTLFLAG_LOCKED, &gAmrmEarly, 0, "early return (no kms/device/display)");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_amrm_valid, CTLFLAG_RD | CTLFLAG_LOCKED, &gAmrmValid, 0, "NVKMS modes that were valid");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_amrm_afterhz, CTLFLAG_RD | CTLFLAG_LOCKED, &gAmrmAfterHz, 0, "modes that passed the refresh filter");   // scaled (HiDPI) desktops published in addKmsRefreshModes
++static int gVramSysmem = 1;   // moved above parseBootArgs so nvrmfbvramsysmem can set it
+ void NVRMNVDAFramebuffer::parseBootArgs()
+ {
+     static bool done; if (done) return; done = true;
+     UInt32 v = 0;
++    { UInt32 mhz = 0; if (PE_parse_boot_argn("nvfbmaxpclk", &mhz, sizeof mhz) && mhz)
++          { gMaxPclkHz = mhz * 1000000u;
++            FBLOG("pixel clock cap: %u MHz (nvfbmaxpclk) -- heavier modes are refused so WindowServer picks a lighter one", mhz); } }
++    { UInt32 m = 0; if (PE_parse_boot_argn("nvrmfbvramsysmem", &m, sizeof m) && m <= 6)
++          { gVramSysmem = (int)m;
++            FBLOG("vram sysmem mode forced by boot-arg nvrmfbvramsysmem=%u", m); } }
+     if (PE_parse_boot_argn("nvfbbpc", &v, sizeof v) && nvrmColorBpcValid(v)) gColorBpc = (int)v;
+     if (PE_parse_boot_argn("nvfbformat", &v, sizeof v) && nvrmColorFormatValid(v)) gColorFormat = (int)v;
+     if (PE_parse_boot_argn("nvfbrange", &v, sizeof v) && nvrmColorRangeValid(v)) gColorRange = (int)v;
+@@ -3245,6 +3343,7 @@
+ }
+ bool NVRMNVDAFramebuffer::start(IOService *provider)
+ {
++    fNvrmNub = provider;
+     { if (nvrm_driver_off()) return false; }
+     {
+         int gate = 0;
+@@ -3335,7 +3434,14 @@
+         fVblTimer = nvrmfbCall(vblFire, this);
+         if (fVblTimer) { uint64_t d; clock_interval_to_deadline(16667, kMicrosecondScale, &d); scheduleCall(fVblTimer, d); }
+         fHwVblWanted = false;
+-        registerPowerDriver(this, kFBPowerStates, 2);
++        { uint32_t fw = 0, fhz = 0;
++      if (PE_parse_boot_argn("nvfbforcew", &fw, sizeof fw) && PE_parse_boot_argn("nvfbforcehz", &fhz, sizeof fhz) && fw && fhz) {
++          fForceW = fw; fForceHz = fhz;
++          fForceCall = nvrmfbCall(forceModeFire, this);
++          if (fForceCall) { uint64_t d; clock_interval_to_deadline(8, kSecondScale, &d); scheduleCall(fForceCall, d);
++              FBLOG("forced mode armed: fb%u will ask for %ux? @%u Hz 8 s after start (nvfbforcew/nvfbforcehz)", fIndex, fw, fhz); }
++      } }
++    registerPowerDriver(this, kFBPowerStates, 2);
+         FBLOG("proxy: started on %s (vbl timer %s)", provider->getName(), fVblTimer ? "armed" : "ALLOCATE FAILED");
+         fbGuardCleared("the integrated-GPU panel proxy started");
+         return true;
+@@ -3462,6 +3568,7 @@
+     NvU32 level = 0;
+     IOReturn r = (rm && fn) ? rm->callPlatformFunction(fn, false, &level, NULL, NULL, NULL) : kIOReturnNotFound;
+     OSSafeReleaseNULL(fn);
++    gBlNvkmsRc = (SInt32)r;
+     bool viaAux = false; EdpBacklightCaps caps = {};
+     if (r != kIOReturnSuccess) {
+         // NVKMS knows no way to dim this panel. If the panel takes brightness over the eDP AUX channel (its DPCD says so), do
+@@ -3470,7 +3577,16 @@
+         unsigned char cap[2] = { 0, 0 };
+         PE_parse_boot_argn("nvfbedpbl", &on, sizeof on);
+         if (on && rm && nvrmDpAux(rm, fGpuId, (unsigned)fDisplay, false, kEdpGeneralCap1, cap, 2) == kIOReturnSuccess) {
++            gBlDpcd701 = (SInt32)cap[0]; gBlDpcd702 = (SInt32)cap[1]; gBlDpcd702b = (SInt32)cap[1];
+             caps = edpBacklightCaps(cap[0], cap[1]);
++            { uint32_t force = 0;
++              if (PE_parse_boot_argn("nvfbedpblforce", &force, sizeof force) && force && (cap[0] & 0x01)) {
++                  // 面板的 0x701 bit0 说 TCON 能调，但 0x702 的能力位没报 —— 有些面板就是这样却仍然接受
++                  // AUX 亮度寄存器。nvfbedpblforce=1 时按"能调"处理，试一次；不行就把这参数去掉。
++                  caps.auxSet = true;
++                  FBLOG("fb%u: nvfbedpblforce: treating the panel as AUX-brightness capable (0x701=0x%02x 0x702=0x%02x)",
++                        fIndex, cap[0], cap[1]);
++              } }
+             FBLOG("fb%u: no NVKMS backlight; eDP DPCD 0x701=0x%02x 0x702=0x%02x -> AUX brightness %s", fIndex, cap[0], cap[1], caps.auxSet ? "supported" : "not offered by the panel");
+             if (caps.auxSet) {
+                 unsigned char msb = 0, lsb = 0;
+@@ -3483,14 +3599,15 @@
+             }
+         }
+     }
+-    if (r != kIOReturnSuccess) { FBLOG("fb%u: internal panel, but NVKMS registered no backlight (0x%x) -- no brightness control", fIndex, r); return; }
++    if (r != kIOReturnSuccess) { gBlState = 3; FBLOG("fb%u: internal panel, but NVKMS registered no backlight (0x%x) -- no brightness control", fIndex, r); return; }
+     fBacklight = NVRMBacklightHandler::withRM(rm, level);
+     if (fBacklight && viaAux) fBacklight->useEdpAux(fGpuId, (unsigned)fDisplay, caps);
+-    if (!fBacklight) { FBLOG("fb%u: backlight handler allocation failed", fIndex); return; }
++    if (!fBacklight) { gBlState = 4; FBLOG("fb%u: backlight handler allocation failed", fIndex); return; }
+     fBacklight->setName("backlight");
+-    if (!fBacklight->attach(this)) { OSSafeReleaseNULL(fBacklight); FBLOG("fb%u: backlight handler attach failed", fIndex); return; }
++    if (!fBacklight->attach(this)) { gBlState = 5; OSSafeReleaseNULL(fBacklight); FBLOG("fb%u: backlight handler attach failed", fIndex); return; }
+     fBacklight->registerService(kIOServiceSynchronous);
+     nvrmBacklightPublishGlobal(fBacklight);
++    gBlState = viaAux ? 2 : 1;
+     { static volatile SInt32 once; if (OSCompareAndSwap(0, 1, &once)) sysctl_register_oid(&sysctl__debug_nvrmfb_backlight_restore); }
+     FBLOG("fb%u: panel backlight at %u%% -- brightness keys and slider through AppleBacklightDisplay", fIndex, (unsigned)level);
+ }
+@@ -3599,16 +3716,23 @@
+ IOReturn NVRMNVDAFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth)
+ {
+     FBLOG("fb%u setDisplayMode 0x%x depth %d (current 0x%x)", fIndex, (unsigned)mode, (int)depth, (unsigned)fCurId);
++    gSetModeCalls++;
+     if (fProxy) return (mode == kModeId && depth == 0) ? kIOReturnSuccess : kIOReturnUnsupportedMode;
++    // 2026-12-09: a submission fault used to survive a FAILED mode set too (the success path was the only place that
++    // cleared it), so one illegal mode request left every later flip refused until reboot -- a frozen panel. Every
++    // attempt builds fresh surfaces, so the fault belongs to the previous state: clear it here, whether or not the
++    // request ends up being accepted.
++    if (fSubmissionFaulted) { fSubmissionFaulted = false; gFlipFaultCleared++; }
+     NVRMBoundedGate modeGate(kModeChangeGateMs);   // held to the end of the call; the inner gates are recursive
+     if (!modeGate.held()) {
+         FBLOG("fb%u setDisplayMode 0x%x: the display gate was not free in %u ms (another framebuffer is starting, relighting or "
+               "waiting on a flip) -- the mode change is refused so WindowServer is not left in the kernel; it will ask again",
+               fIndex, (unsigned)mode, kModeChangeGateMs);
++        gSetModeTimeout++;
+         return kIOReturnTimeout;
+     }
+     fNewIdOnce = 0;
+-    if (depth != 0) return kIOReturnUnsupportedMode;
++    if (depth != 0) { gSetModeUnsup++; return kIOReturnUnsupportedMode; }
+     IOReturn result;
+     if ((mode >> 16) == 4 && fSurN) {
+         result = dtIndex(mode) >= 0 ? switchSurround(mode) : kIOReturnUnsupportedMode;
+@@ -3619,7 +3743,7 @@
+             : (fHdrWant = false, switchMode(kModeId, fBootMode, fBootW, fBootH, 0));
+     } else {
+         int i = dtIndex(mode);
+-        if (i < 0) return kIOReturnUnsupportedMode;
++        if (i < 0) { gSetModeNoIndex++; return kIOReturnUnsupportedMode; }
+         if (mode == fCurId && dtIsCurrent(fDT[i])) {
+             result = fModeSet ? kIOReturnSuccess : (applyMode() ? kIOReturnSuccess : kIOReturnError);
+         } else {
+@@ -3627,6 +3751,12 @@
+             if (!edidModeFor(&fDT[i], &m)) dtToKapi(&fDT[i], &m);
+             NvU32 w = 0, h = 0; dtSurfaceSize(&fDT[i], &w, &h);
+             const IODetailedTimingInformationV2 dt = fDT[i];
++            if (gMaxPclkHz && dt.pixelClock > gMaxPclkHz) {
++                FBLOG("fb%u setDisplayMode 0x%x: pixel clock %u Hz is above the %u Hz cap (nvfbmaxpclk) -- refusing, "
++                      "so WindowServer keeps looking for a mode this link can carry without DSC",
++                      fIndex, (unsigned)mode, (unsigned)dt.pixelClock, (unsigned)gMaxPclkHz);
++                return kIOReturnUnsupportedMode;
++            }
+             fHdrWant = gHdrOn && fHdrCapable && dt.dynamicRange == kIODynamicRangeHDR10;
+             {   // is it a scaled mode, and how heavy
+                 const UInt64 tot = (UInt64)(dt.horizontalActive + dt.horizontalBlanking) * (dt.verticalActive + dt.verticalBlanking);
+@@ -3638,7 +3768,7 @@
+             if (result == kIOReturnSuccess) fCurDT = dt;
+         }
+     }
+-    if (result == kIOReturnSuccess) refreshDisplayAudioProperties();
++    if (result == kIOReturnSuccess) { gSetModeOk++; refreshDisplayAudioProperties(); } else { gSetModeErr++; }
+     return result;
+ }
+ void NVRMNVDAFramebuffer::publishStartupTiming()
+@@ -3715,6 +3845,13 @@
+ }
+ void NVRMNVDAFramebuffer::dtSurfaceSize(const IODetailedTimingInformationV2 *d, NvU32 *w, NvU32 *h)
+ {
++    // 2026-12-09 HiDPI: for a scaled mode `horizontalActive` is the display raster (what the panel scans) and
++    // `horizontalScaled` is the desktop in points; the scanout buffer is 2x the points. Unscaled modes keep the
++    // old answer (raster == buffer).
++    if (d->horizontalScaled && d->verticalScaled) {
++        *w = d->horizontalScaled * 2u; *h = d->verticalScaled * 2u;
++        return;
++    }
+     *w = d->horizontalActive; *h = d->verticalActive;
+ }
+ static void dtRasterTurned(const IODetailedTimingInformationV2 *d, NvU32 *w, NvU32 *h)
+@@ -3800,9 +3937,36 @@
+     { uint32_t hidpi = 0;
+       uint32_t dsrOn = 0; PE_parse_boot_argn("nvfbdsr", &dsrOn, sizeof dsrOn);
+       if ((PE_parse_boot_argn("nvfbhidpi", &hidpi, sizeof hidpi) && hidpi) || dsrOn) {
+-          fScalerMaxW = mw * 2 > 7680 ? 7680 : mw * 2;
+-          fScalerMaxH = mh * 2 > 4320 ? 4320 : mh * 2;
+-          FBLOG("nvfbhidpi: scaled desktops up to %ux%u on a %ux%u raster", fScalerMaxW, fScalerMaxH, mw, mh);
++          // 2026-12-08: the 2x reserve is what pushed a 1440p panel + a 4K panel to 183 MiB of a 256 MB BAR1
++          // (4x the pixels each), which left surfaces 57 MiB and made WindowServer fall back to system memory and
++          // die. The factor is now tunable (nvfbhidpiscale, percent, default 200 = the old behaviour) and, more
++          // importantly, shrunk until the reservations of all heads fit half the aperture: a reserve that cannot
++          // be kept is worse than a smaller one that can.
++          uint32_t scale = 200;
++          PE_parse_boot_argn("nvfbhidpiscale", &scale, sizeof scale);
++          if (scale < 100) scale = 100;
++          if (scale > 200) scale = 200;
++          const unsigned hd = gNDpy > 0 ? (unsigned)gNDpy : 1u;
++          const NvU64 half = fBarLen ? (NvU64)fBarLen / 2 : ~(NvU64)0;
++          auto reserveBytes = [&](uint32_t s, NvU64 *out) {
++              const NvU64 w = ((NvU64)mw * s + 99) / 100, h = ((NvU64)mh * s + 99) / 100;
++              const NvU64 pitch = (w * 4 + pitchAlign - 1) & ~((NvU64)pitchAlign - 1);
++              *out = (pitch * h + 0xffff) & ~0xffffull;
++              return *out;
++          };
++          NvU64 b = 0;
++          while (scale > 100) {
++              reserveBytes(scale, &b);
++              if (b * hd <= half) break;
++              scale = scale > 150 ? 150 : (scale > 125 ? 125 : 100);
++          }
++          reserveBytes(scale, &b);
++          fScalerMaxW = (NvU32)(((NvU64)mw * scale + 99) / 100);
++          fScalerMaxH = (NvU32)(((NvU64)mh * scale + 99) / 100);
++          if (fScalerMaxW > 7680) fScalerMaxW = 7680;
++          if (fScalerMaxH > 4320) fScalerMaxH = 4320;
++          FBLOG("nvfbhidpi: scaled desktops up to %ux%u on a %ux%u raster (factor %u%%, %u head(s), reserve %llu of half-aperture %llu)",
++                fScalerMaxW, fScalerMaxH, mw, mh, scale, hd, (unsigned long long)b, (unsigned long long)half);
+       } }
+     const NvU64 mp_ = ((NvU64)fScalerMaxW * 4 + pitchAlign - 1) & ~((NvU64)pitchAlign - 1);
+     fAllocSize = (mp_ * fScalerMaxH + 0xffff) & ~0xffffull;
+@@ -3820,7 +3984,8 @@
+ // across repeated setDetailedTimings calls for the same display.
+ unsigned NVRMNVDAFramebuffer::addKmsRefreshModes(unsigned n)
+ {
+-    if (!fKms || !fDev || !fDisplay) return n;
++    gAmrmCalls++;
++    if (!fKms || !fDev || !fDisplay) { gAmrmEarly++; return n; }
+     const unsigned cap = sizeof fDT / sizeof fDT[0], fromMac = n;
+     // Publish a desktop timing for the boot raster too; the basic boot mode
+     // alone is not a desktop-capable detailed timing.
+@@ -3839,6 +4004,7 @@
+                   k.pixelClockHz, (unsigned)valid, (unsigned)pref, r == 0 ? " (empty slot)" : "",
+                   (k.flags.interlaced || k.flags.doubleScan) ? " interlaced/doublescan" : "");
+         if (r == 0 || !valid) continue;
++        gAmrmValid++;
+         if (k.flags.interlaced || k.flags.doubleScan || !k.pixelClockHz || k.hTotal <= k.hVisible || k.vTotal <= k.vVisible ||
+             k.hSyncStart < k.hVisible || k.hSyncEnd < k.hSyncStart || k.vSyncStart < k.vVisible || k.vSyncEnd < k.vSyncStart) continue;
+         int tmpl = -1; bool have = false, raster = false;
+@@ -3925,7 +4091,44 @@
+             k.hSyncStart < k.hVisible || k.hSyncEnd < k.hSyncStart || k.vSyncStart < k.vVisible || k.vSyncEnd < k.vSyncStart) continue;
+         const NvU64 tot = (NvU64)k.hTotal * k.vTotal;
+         const NvU32 hz = (NvU32)((k.pixelClockHz + tot / 2) / tot);
++        // Gated off by default: macOS 15.8.3 turns these into plain modes of the nominal size and keeps
++        // none of the "looks like" sizes, so the experiment needs nvfbhidpi>=2 to run.
++        { uint32_t hidpiExp = 0; PE_parse_boot_argn("nvfbhidpi", &hidpiExp, sizeof hidpiExp);
++          if (hidpiExp >= 2) {
++        // 2026-12-09 HiDPI: publish scaled desktops on this raster. `horizontalActive` stays the raster (what the
++        // panel scans and what dtToKapi hands to NVKMS); `horizontalScaled` is the desktop in points, which is what
++        // getInformationForDisplayMode reports as nominal and what makes macOS list a "looks like WxH" size. The
++        // timing is built straight from the NVKMS mode, so no template from fDT is needed.
++        for (unsigned hs = 0; hs < 1 && n < cap; hs++) {
++            static const unsigned num[1] = { 3 }, den[1] = { 4 };   // only 3/4: test whether macOS then keeps it
++            const NvU32 dw = (NvU32)(((NvU64)k.hVisible * num[hs]) / den[hs]);
++            const NvU32 dh = (NvU32)(((NvU64)k.vVisible * num[hs]) / den[hs]);
++            if (dw < 1024 || dh < 600) continue;
++            // fScalerMaxW/H are 0 before computeScanoutCaps has run; treat "unknown" as "no limit" (bounded by 8K)
++            if (((fScalerMaxW ? (NvU64)dw * 2 > fScalerMaxW : (NvU64)dw * 2 > 7680) ||
++                 (fScalerMaxH ? (NvU64)dh * 2 > fScalerMaxH : (NvU64)dh * 2 > 4320))) continue;
++            unsigned dup = 0;
++            for (unsigned j = 0; j < n; j++)
++                if (fDT[j].horizontalActive == k.hVisible && fDT[j].verticalActive == k.vVisible &&
++                    fDT[j].horizontalScaled == dw && fDT[j].verticalScaled == dh) dup = 1;
++            if (dup) continue;
++            IODetailedTimingInformationV2 b = {};
++            b.horizontalActive = k.hVisible; b.horizontalBlanking = k.hTotal - k.hVisible;
++            b.horizontalSyncOffset = k.hSyncStart - k.hVisible; b.horizontalSyncPulseWidth = k.hSyncEnd - k.hSyncStart;
++            b.verticalActive = k.vVisible; b.verticalBlanking = k.vTotal - k.vVisible;
++            b.verticalSyncOffset = k.vSyncStart - k.vVisible; b.verticalSyncPulseWidth = k.vSyncEnd - k.vSyncStart;
++            b.pixelClock = b.minPixelClock = b.maxPixelClock = k.pixelClockHz;
++            b.horizontalSyncConfig = k.flags.hSyncPos ? 1 : 0; b.verticalSyncConfig = k.flags.vSyncPos ? 1 : 0;
++            b.horizontalScaled = dw; b.verticalScaled = dh;
++            b.scalerFlags = kIOScaleStretchToFit;
++            b.detailedTimingModeID = 0x10000u | (i << 8) | (unsigned)(3 + hs);
++            fDT[n++] = b;
++            gHidpiPublished++;
++        }
++        } }
++
+         if (hz < kNvrmDerivedRateMinHz) continue;
++        gAmrmAfterHz++;
+         for (unsigned copy = 1; copy <= 2 && n < cap; copy++) {
+             const NvU32 div = copy == 1 ? 2 : 4, dhzWant = (hz + div / 2) / div;
+             if (dhzWant < kNvrmDerivedRateFloorHz) continue;
+@@ -3966,6 +4169,7 @@
+             FBLOG("fb%u derived refresh rate: %ux%u @%u Hz (native %u Hz / %u) as dt 0x%x", fIndex, k.hVisible, k.vVisible,
+                   dhzWant, hz, div, b.detailedTimingModeID);
+         }
++
+     }
+     if (!fromMac) fKmsModesLogged = true;
+     setProperty("NVRMRefreshModesAdded", (unsigned long long)added, 32);
+@@ -4041,6 +4245,13 @@
+     fScan30 = ten;
+     fSurf = ns; fFrontSurf = shown; fMode = m; fW = w; fH = h; fPitch = pitch;
+     fRasterW = m.timings.hVisible; fRasterH = m.timings.vVisible; fCurId = id; fModeSet = true; fModeSwitches++;
++    // 2026-12-09: a submission fault used to refuse every later flip until reboot, which is exactly what
++    // "switched to 152 Hz and it became laggy" looked like. A successful mode set builds a fresh scanout
++    // surface and a fresh surface cache, so the fault state belongs to the old one: clear it here.
++    if (fSubmissionFaulted) {
++        fSubmissionFaulted = false;
++        gFlipFaultCleared++;
++    }
+     fCurShownKnown = false;   // the mode set named no cursor
+     publishFlipWait();
+     fHwVblTries = 0;   // a new mode gets its own hardware-vblank tries (fModeSet stays set, so vblFire would not reset them)
+@@ -4096,7 +4307,27 @@
+         struct NvKmsKapiDisplayMode m = {};
+         if (!edidModeFor(d, &m)) {
+             dtToKapi(d, &m);
+-            if (!fKms->validateDisplayMode(fDev, fDisplay, &m)) why = "NVKMS validateDisplayMode refused the raster (not an EDID mode)";
++            const UInt64 epoch = readFlipEpoch();
++            if (epoch != fValEpoch) { fValEpoch = epoch; fValN = 0; }
++            const UInt32 kh = d->horizontalActive, kv = d->verticalActive;
++            const UInt32 kht = d->horizontalActive + d->horizontalBlanking;
++            const UInt32 kvt = d->verticalActive + d->verticalBlanking;
++            const UInt32 kp = (UInt32)d->pixelClock;
++            bool known = false, ok = false;
++            for (unsigned i = 0; i < fValN; i++)
++                if (fValKey[i].h == kh && fValKey[i].v == kv && fValKey[i].ht == kht && fValKey[i].vt == kvt && fValKey[i].pclk == kp) {
++                    known = true; ok = fValRes[i] != 0; break;
++                }
++            if (known) {
++                OSIncrementAtomic(&gValKapiHits);
++                if (!ok) why = "NVKMS validateDisplayMode refused the raster (cached)";
++            } else {
++                OSIncrementAtomic(&gValKapiCalls);
++                ok = fKms->validateDisplayMode && fKms->validateDisplayMode(fDev, fDisplay, &m);
++                if (fValN < 128) { fValKey[fValN].h = kh; fValKey[fValN].v = kv; fValKey[fValN].ht = kht;
++                                   fValKey[fValN].vt = kvt; fValKey[fValN].pclk = kp; fValRes[fValN] = ok ? 1 : 0; fValN++; }
++                if (!ok) why = "NVKMS validateDisplayMode refused the raster (not an EDID mode)";
++            }
+         }
+     }
+     if (fValidateCalls <= 48 || why == nullptr)
+@@ -4834,11 +5065,24 @@
+     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_mapped_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_budget_bytes);
+     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_aware);
+     sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest); sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest_mode);
++    sysctl_register_oid(&sysctl__debug_nvrmfb_backlight_state);
++    sysctl_register_oid(&sysctl__debug_nvrmfb_backlight_nvkms_rc);
++    sysctl_register_oid(&sysctl__debug_nvrmfb_backlight_dpcd);
++    sysctl_register_oid(&sysctl__debug_nvrmfb_backlight_dpcd2);
+     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_interval); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_sum);
+     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_n); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_max);
+     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_lean);
+     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_waits);
+-    sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_timeouts); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_max_us);
++    sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_timeouts);
++    sysctl_register_oid(&sysctl__debug_nvrmfb_setmode_calls); sysctl_register_oid(&sysctl__debug_nvrmfb_setmode_ok);
++    sysctl_register_oid(&sysctl__debug_nvrmfb_setmode_err); sysctl_register_oid(&sysctl__debug_nvrmfb_setmode_unsup);
++    sysctl_register_oid(&sysctl__debug_nvrmfb_setmode_timeout); sysctl_register_oid(&sysctl__debug_nvrmfb_setmode_noindex);
++    sysctl_register_oid(&sysctl__debug_nvrmfb_val_kapi_calls); sysctl_register_oid(&sysctl__debug_nvrmfb_val_kapi_hits);
++    sysctl_register_oid(&sysctl__debug_nvrmfb_flip_ok);
++    sysctl_register_oid(&sysctl__debug_nvrmfb_flip_fault_cleared);
++    sysctl_register_oid(&sysctl__debug_nvrmfb_flip_rej_gate); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_rej_size);
++    sysctl_register_oid(&sysctl__debug_nvrmfb_flip_rej_sysmem); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_rej_hw);
++    sysctl_register_oid(&sysctl__debug_nvrmfb_flip_rej_mode); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_rej_slot); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_max_us);
+     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_late); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_deferred); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_auto);
+     sysctl_register_oid(&sysctl__debug_nvrmfb_color_bpc); sysctl_register_oid(&sysctl__debug_nvrmfb_color_format);
+     sysctl_register_oid(&sysctl__debug_nvrmfb_color_range); sysctl_register_oid(&sysctl__debug_nvrmfb_color_vibrance);
+@@ -4848,16 +5092,51 @@
+ // allocated from system memory, NVAccel is handed the handle with phys 0, and the family takes its own no-aperture
+ // path -- NVResource::getApertureMemoryDescriptor() returns nullptr and CPU access goes through
+ // performTransaction's copy into kva. Scanout and cursor keep their windows: they need zero-copy.
+-static int gVramSysmem = 1;
+ SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_sysmem, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramSysmem, 0,
+            "1 = a surface refused a BAR1 window is granted system memory instead (phys 0, copied when the CPU asks)");
+ static SInt64 gCntSysmem, gCntSysmemBytes, gCntSysmemFail;
++// 2026-12-09: per-mode counters. FBLOG does not reach the unified log on this machine, so every
++// experiment has to be readable through sysctl or it cannot be judged at all.
++static int gCntGrantEnter, gCntMode3, gCntMode4, gCntMode5, gCntMode6, gCntMode6Fail;
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_grant_mode6_enter, CTLFLAG_RD | CTLFLAG_LOCKED, &gM6Enter, 0, "mode-6 branch entered");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_grant_mode6_allocfail, CTLFLAG_RD | CTLFLAG_LOCKED, &gM6AllocFail, 0, "mode 6: allocateMemory returned null");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_grant_mode6_vafail, CTLFLAG_RD | CTLFLAG_LOCKED, &gM6VaFail, 0, "mode 6: GPU VA alloc/map failed");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_hidpi_published, CTLFLAG_RD | CTLFLAG_LOCKED, &gHidpiPublished, 0, "scaled (HiDPI) desktops published");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_grant_enter, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntGrantEnter, 0, "vramGrant calls");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_grant_mode3, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntMode3, 0, "grants through mode 3 (video memory, mapped)");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_grant_mode4, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntMode4, 0, "grants through mode 4 (transient map)");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_grant_mode5, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntMode5, 0, "grants through mode 5 (video memory, no map)");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_grant_mode6, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntMode6, 0, "grants through mode 6 (GPU VA)");
++SYSCTL_INT(_debug, OID_AUTO, nvrmfb_grant_mode6_fail, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntMode6Fail, 0, "mode 6 mapping failures");
++// 2026-12-09: mode 3 (VRAM grants) had no counter of its own, so its log lines were throttled by the shared
++// gCntSysmem gate and the experiment was unreadable. These belong to mode 3 only.
++static SInt64 gCntVram, gCntVramFail;
+ static volatile SInt32 gSysmemFails;   // consecutive failures; eight in a row switches the fallback off (see below)
+ 
+ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
+ {
+     NVRMDisplayGate gate; if (!gate.valid()) return false;
+     nvrmfbInstallSysctl();
++    // 2026-12-09 instrument: is vramGrant even the path the family uses for its surfaces, and with which mode?
++    OSIncrementAtomic(&gCntGrantEnter);
++    // 2026-12-09: this switch is declared below the registration function, so it was never registered and
++    // `sysctl debug.nvrmfb_vram_sysmem` answered "unknown oid" -- the plan-1 fallback could not be turned off live.
++    { static bool reg; if (!reg) { reg = true;
++        sysctl_register_oid(&sysctl__debug_nvrmfb_vram_sysmem);
++        sysctl_register_oid(&sysctl__debug_nvrmfb_grant_enter);
++        sysctl_register_oid(&sysctl__debug_nvrmfb_grant_mode3);
++        sysctl_register_oid(&sysctl__debug_nvrmfb_grant_mode4);
++        sysctl_register_oid(&sysctl__debug_nvrmfb_grant_mode5);
++        sysctl_register_oid(&sysctl__debug_nvrmfb_grant_mode6);
++        sysctl_register_oid(&sysctl__debug_nvrmfb_grant_mode6_fail);
++        sysctl_register_oid(&sysctl__debug_nvrmfb_grant_mode6_enter);
++        sysctl_register_oid(&sysctl__debug_nvrmfb_grant_mode6_allocfail);
++        sysctl_register_oid(&sysctl__debug_nvrmfb_grant_mode6_vafail);
++        sysctl_register_oid(&sysctl__debug_nvrmfb_hidpi_published);
++        sysctl_register_oid(&sysctl__debug_nvrmfb_amrm_calls);
++        sysctl_register_oid(&sysctl__debug_nvrmfb_amrm_early);
++        sysctl_register_oid(&sysctl__debug_nvrmfb_amrm_valid);
++        sysctl_register_oid(&sysctl__debug_nvrmfb_amrm_afterhz); } }
+     r->phys = 0; r->kva = nullptr; r->handle = nullptr; r->actualSize = 0; r->mappedTotal = 0;
+     if (!fKms || !fDev) { FBLOG("nvAllocVram: no NVKMS device yet"); return false; }
+     NvU64 want = (r->size + 0xFFFFull) & ~0xFFFFull;
+@@ -4888,6 +5167,205 @@
+                   (long long)gCntGrant, (long long)gCntGrantBytes, (long long)gCntRelease, (long long)gCntReleaseBytes,
+                   (long long)gVramMappedBytes, (long long)gVramParkedBytes, gNParkedForever, (long long)gVramDisplayBytes,
+                   (long long)budget, (unsigned long long)fBarLen);
++        if (gVramSysmem == 6) {
++            gM6Enter++;
++            // 2026-12-09 mode 6: video memory + a GPU virtual address from NVRM's existing GPU-VA ABI
++            // (nvGpuVaAlloc / nvGpuVaMap -> NV04_MAP_MEMORY_DMA dmaOffset). No CPU window is involved.
++            // If the mapping fails, fall through to the normal paths, so this can never be worse than today.
++            struct NvKmsKapiAllocateMemoryParams vp; nvu_zero(&vp, sizeof vp);
++            NvU8 vc = 0;
++            vp.layout = NvKmsSurfaceMemoryLayoutPitch;
++            vp.type   = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
++            vp.size   = want;
++            vp.useVideoMemory = NV_TRUE;
++            vp.compressible   = &vc;
++            struct NvKmsKapiMemory *vm = fKms->allocateMemory(fDev, &vp);
++            if (!vm) gM6AllocFail++;
++            NvU64 gpuva = 0;
++            if (vm && fNvrmNub) {
++                struct NVRMGpuVaRequest a; nvu_zero(&a, sizeof a);
++                a.version = NVRM_GPUVA_ABI_VERSION; a.kapiDevice = fDev; a.kapiMemory = vm;
++                a.size = want; a.isVidmem = 1; a.align = 0x10000;
++                const OSSymbol *fnA = OSSymbol::withCStringNoCopy(NVRM_GPUVA_FN_ALLOC);
++                const OSSymbol *fnM = OSSymbol::withCStringNoCopy(NVRM_GPUVA_FN_MAP);
++                if (fnA && fnM) {
++                    fNvrmNub->callPlatformFunction(fnA, false, &a, nullptr, nullptr, nullptr);
++                    if (a.hVirt) {
++                        struct NVRMGpuVaRequest m; nvu_zero(&m, sizeof m);
++                        m.version = NVRM_GPUVA_ABI_VERSION; m.kapiDevice = fDev; m.kapiMemory = vm;
++                        m.size = want; m.isVidmem = 1; m.hVirt = a.hVirt; m.hClient = a.hClient; m.hDevice = a.hDevice;
++                        if (fNvrmNub->callPlatformFunction(fnM, false, &m, nullptr, nullptr, nullptr) == kIOReturnSuccess)
++                            gpuva = m.gpuva;
++                        const OSSymbol *fnF = OSSymbol::withCStringNoCopy(NVRM_GPUVA_FN_FREE);
++                        if (fnF) { fNvrmNub->callPlatformFunction(fnF, false, &a, nullptr, nullptr, nullptr); fnF->release(); }
++                    }
++                    fnA->release(); fnM->release();
++                }
++            }
++            if (vm && !gpuva) gM6VaFail++;
++            UInt64 c6 = 0;
++            if (vm && gpuva) c6 = gAllocations.insert(vm, want);
++            if (c6) {
++                gCntMode6++;
++                OSAddAtomic64((SInt64)want, &gMode6Bytes);
++                OSAddAtomic64((SInt64)want, &gCntSysmemBytes);
++                gSysmemFails = 0;
++                r->handle = vm; r->actualSize = want; r->phys = gpuva; r->kva = nullptr;
++                r->mappedTotal = (unsigned long long)gVramMappedBytes;
++                r->allocationCookie = c6;
++                if (gCntVram <= 8 || (gCntVram & 63) == 0)
++                    FBLOG("nvAllocVram(%llu): granted in VIDEO MEMORY with GPU VA 0x%llx (mode 6, #%lld) -- no CPU window",
++                          (unsigned long long)want, (unsigned long long)gpuva, (long long)gCntVram);
++                return true;
++            }
++            if (vm) fKms->freeMemory(fDev, vm);
++            gCntMode6Fail++;
++            if (gCntMode6Fail <= 8)
++                FBLOG("nvAllocVram(%llu): mode 6 GPU-VA mapping failed (#%lld) -- falling back",
++                      (unsigned long long)want, (long long)gCntVramFail);
++        }
++        if (gVramSysmem == 5) {
++            // 2026-12-09 mode 5: video memory, NO mapping at all. flipToMemory hands the NvKmsKapiMemory handle
++            // straight to NVKMS, and NVKMS knows the VRAM address internally; the aperture address we normally
++            // hand out is only needed by callers that must CPU-map the surface. If the family is happy with
++            // phys = 0 for a vidmem-backed handle, this escapes the 256 MB window completely.
++            struct NvKmsKapiAllocateMemoryParams vp; nvu_zero(&vp, sizeof vp);
++            NvU8 vc = 0;
++            vp.layout = NvKmsSurfaceMemoryLayoutPitch;
++            vp.type   = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
++            vp.size   = want;
++            vp.useVideoMemory = NV_TRUE;
++            vp.compressible   = &vc;
++            struct NvKmsKapiMemory *vm = fKms->allocateMemory(fDev, &vp);
++            UInt64 c5 = 0;
++            if (vm) c5 = gAllocations.insert(vm, want);
++            if (c5) {
++                gCntMode5++;
++                OSAddAtomic64((SInt64)want, &gCntSysmemBytes);
++                gSysmemFails = 0;
++                r->handle = vm; r->actualSize = want; r->phys = 0; r->kva = nullptr;
++                r->mappedTotal = (unsigned long long)gVramMappedBytes;
++                r->allocationCookie = c5;
++                if (gCntVram <= 8 || (gCntVram & 63) == 0)
++                    FBLOG("nvAllocVram(%llu): granted in VIDEO MEMORY, no mapping (mode 5, #%lld) handle %p -- flip must use the handle",
++                          (unsigned long long)want, (long long)gCntVram, vm);
++                return true;
++            }
++            if (vm) fKms->freeMemory(fDev, vm);
++            gCntVramFail++;
++        }
++        if (gVramSysmem == 4) {
++            // 2026-12-09 mode 4: allocate video memory, map it ONLY long enough to learn the display physical
++            // address, then unmap. The window is therefore used transiently instead of for the allocation's life,
++            // which is what mode 3 ran out of. The surface stays in VRAM and keeps its physical address, so
++            // flipToMemory should accept it; only CPU access through kva is lost (kva = NULL).
++            struct NvKmsKapiAllocateMemoryParams vp; nvu_zero(&vp, sizeof vp);
++            NvU8 vc = 0;
++            vp.layout = NvKmsSurfaceMemoryLayoutPitch;
++            vp.type   = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
++            vp.size   = want;
++            vp.useVideoMemory = NV_TRUE;
++            vp.compressible   = &vc;
++            struct NvKmsKapiMemory *vm = fKms->allocateMemory(fDev, &vp);
++            NvU64 vphys = 0;
++            if (vm) {
++                void *k = nullptr;
++                if (fKms->mapMemory(fDev, vm, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &k) && k && fPhysForVa)
++                    vphys = fPhysForVa(k);
++                if (k) fKms->unmapMemory(fDev, vm, NVKMS_KAPI_MAPPING_TYPE_KERNEL, k);
++            }
++            UInt64 c4 = 0;
++            if (vm && vphys) c4 = gAllocations.insert(vm, want);
++            if (c4) {
++                gCntMode4++;
++                OSAddAtomic64((SInt64)want, &gCntSysmemBytes);
++                gSysmemFails = 0;
++                r->handle = vm; r->actualSize = want; r->phys = vphys; r->kva = nullptr;
++                r->mappedTotal = (unsigned long long)gVramMappedBytes;
++                r->allocationCookie = c4;
++                if (gCntVram <= 8 || (gCntVram & 63) == 0)
++                    FBLOG("nvAllocVram(%llu): granted in VIDEO MEMORY, window released (mode 4, #%lld) phys 0x%llx kva none",
++                          (unsigned long long)want, (long long)gCntVram, (unsigned long long)vphys);
++                return true;
++            }
++            if (vm) fKms->freeMemory(fDev, vm);
++            gCntVramFail++;
++        }
++        if (gVramSysmem == 3) {
++            // 2026-12-09: mode 3 = spend VRAM instead of system memory when the BAR1 budget is gone.
++            // The probe showed a useVideoMemory=TRUE allocation succeeds and yields a display-engine physical
++            // address, and flipToMemory only refuses because !isVidmem(mem). Granting VRAM therefore keeps the
++            // surface flippable. The risk this mode exists to measure: every such allocation is windowed through
++            // BAR1 for CPU access, so the 256 MB window may fill at the hardware level even though our own budget
++            // accounting no longer sees it.
++            struct NvKmsKapiAllocateMemoryParams vp; nvu_zero(&vp, sizeof vp);
++            NvU8 vc = 0;
++            vp.layout = NvKmsSurfaceMemoryLayoutPitch;
++            vp.type   = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
++            vp.size   = want;
++            vp.useVideoMemory = NV_TRUE;
++            vp.compressible   = &vc;
++            struct NvKmsKapiMemory *vm = fKms->allocateMemory(fDev, &vp);
++            void *vkva = nullptr; NvU64 vphys = 0;
++            if (vm && (!fKms->mapMemory(fDev, vm, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &vkva) || !vkva)) {
++                fKms->freeMemory(fDev, vm); vm = nullptr; vkva = nullptr;
++            }
++            if (vm && vkva && fPhysForVa) vphys = fPhysForVa(vkva);
++            const bool isVid = (vm && fKms->isVidmem) ? fKms->isVidmem(vm) : false;
++            UInt64 cookie3 = 0;
++            if (vm && vphys) cookie3 = gAllocations.insert(vm, want);
++            if (cookie3) {
++                gCntMode3++;
++                OSAddAtomic64((SInt64)want, &gCntSysmemBytes);
++                gSysmemFails = 0;
++                r->handle = vm; r->actualSize = want; r->phys = vphys; r->kva = vkva;
++                r->mappedTotal = (unsigned long long)gVramMappedBytes;
++                r->allocationCookie = cookie3;
++                if (gCntVram <= 8 || (gCntVram & 63) == 0)
++                    FBLOG("nvAllocVram(%llu): granted in VIDEO MEMORY (#%lld, %lld B this way) phys 0x%llx isVidmem=%d",
++                          (unsigned long long)want, (long long)gCntVram, (long long)gCntSysmemBytes,
++                          (unsigned long long)vphys, (int)isVid);
++                return true;
++            }
++            if (vm) {
++                if (vkva) fKms->unmapMemory(fDev, vm, NVKMS_KAPI_MAPPING_TYPE_KERNEL, vkva);
++                fKms->freeMemory(fDev, vm);
++            }
++            gCntVramFail++;
++            if (gCntVramFail <= 8)
++                FBLOG("nvAllocVram(%llu): VIDEO MEMORY grant failed (%lld so far) -- falling back to system memory",
++                      (unsigned long long)want, (long long)gCntVramFail);
++        }
++        if (gVramSysmem == 2) {
++            // 2026-12-09 probe (no behaviour change): when the window is spent, would a VRAM-backed allocation
++            // without a BAR1 window work for a surface? The answer decides whether "只授显存" is viable at all.
++            // Allocated, mapped, measured, freed -- the grant itself still takes the paths below unchanged.
++            struct NvKmsKapiAllocateMemoryParams vp; nvu_zero(&vp, sizeof vp);
++            NvU8 vc = 0;
++            vp.layout = NvKmsSurfaceMemoryLayoutPitch;
++            vp.type   = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
++            vp.size   = want;
++            vp.useVideoMemory = NV_TRUE;
++            vp.compressible   = &vc;
++            struct NvKmsKapiMemory *vm = fKms->allocateMemory(fDev, &vp);
++            void *vkva = nullptr; NvU64 vphys = 0, vuser = 0;
++            if (vm) {
++                if (!fKms->mapMemory(fDev, vm, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &vkva)) vkva = nullptr;
++                if (vkva && fPhysForVa) vphys = fPhysForVa(vkva);
++                void *u = nullptr;
++                if (fKms->mapMemory(fDev, vm, NVKMS_KAPI_MAPPING_TYPE_USER, &u)) vuser = (NvU64)(uintptr_t)u;
++            }
++            static int probeLogged = 0;
++            if (probeLogged < 8) { probeLogged++;
++                FBLOG("VRAM probe: %llu bytes useVideoMemory=TRUE -> %s kva %s kernelPhys 0x%llx userPhys 0x%llx",
++                      (unsigned long long)want, vm ? "allocated" : "FAILED", vkva ? "set" : "null",
++                      (unsigned long long)vphys, (unsigned long long)vuser); }
++            if (vm) {
++                if (vkva) fKms->unmapMemory(fDev, vm, NVKMS_KAPI_MAPPING_TYPE_KERNEL, vkva);
++                if (vuser) fKms->unmapMemory(fDev, vm, NVKMS_KAPI_MAPPING_TYPE_USER, (void *)(uintptr_t)vuser);
++                fKms->freeMemory(fDev, vm);
++            }
++        }
+         if (gVramSysmem) {
+             struct NvKmsKapiAllocateMemoryParams mp; nvu_zero(&mp, sizeof mp);
+             NvU8 compressible = 0;
+@@ -4901,13 +5379,23 @@
+             if (sm && (!fKms->mapMemory(fDev, sm, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &skva) || !skva)) {
+                 fKms->freeMemory(fDev, sm); sm = nullptr; skva = nullptr;
+             }
++            UInt64 cookie = 0;
+             if (sm) {
+-                const UInt64 cookie = gAllocations.insert(sm, want);
++                cookie = gAllocations.insert(sm, want);
++                if (!cookie) {
++                    // The table is fixed size; a grant it cannot record would leak, because release looks the
++                    // handle up in it. Undo the allocation and let the caller see a plain refusal instead.
++                    if (skva) fKms->unmapMemory(fDev, sm, NVKMS_KAPI_MAPPING_TYPE_KERNEL, skva);
++                    fKms->freeMemory(fDev, sm); sm = nullptr; skva = nullptr;
++                }
++            }
++            if (sm) {
+                 OSAddAtomic64(1, &gCntSysmem);
+                 OSAddAtomic64((SInt64)want, &gCntSysmemBytes);
+                 gSysmemFails = 0;
+                 r->handle = sm; r->actualSize = want; r->phys = 0; r->kva = skva;
+-                r->mappedTotal = (unsigned long long)gVramMappedBytes; r->allocationCookie = cookie;
++                r->mappedTotal = (unsigned long long)gVramMappedBytes;
++                r->allocationCookie = cookie;
+                 if (gCntSysmem <= 8 || (gCntSysmem & 255) == 0)
+                     FBLOG("nvAllocVram(%llu): granted in SYSTEM MEMORY (#%lld, %lld bytes this way) -- no BAR1 window, "
+                           "kva set, the CPU reaches it through the family's copy path", (unsigned long long)want,
+@@ -5085,6 +5573,7 @@
+     fKms->freeMemory(fDev, mem);
+     if (fBar1Base && r->phys >= fBar1Base && r->actualSize) nvrmHolesRemove(&gVramHoles, r->phys - fBar1Base, r->actualSize);
+     if (r->phys && r->actualSize) OSAddAtomic64(-(SInt64)r->actualSize, &gVramMappedBytes);   // sysmem grants took no window
++    if (!r->kva && r->phys && r->actualSize) OSAddAtomic64(-(SInt64)r->actualSize, &gMode6Bytes);  // mode-6 grant: return its share
+     OSAddAtomic64(1, &gCntRelease); OSAddAtomic64((SInt64)r->actualSize, &gCntReleaseBytes);
+     r->handle = nullptr; r->kva = nullptr; r->phys = 0; r->actualSize = 0; r->allocationCookie = 0;
+     return true;
+@@ -5184,15 +5673,16 @@
+ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h,
+                                    unsigned pitch, int *rcOut, bool pure, UInt64 cookie)
+ {
+-    NVRMDisplayGate gate; if (!gate.valid() || fSubmissionFaulted) return false;
++    NVRMDisplayGate gate; if (!gate.valid() || fSubmissionFaulted) { gFlipRejGate++; return false; }
+     if (mem) {
+         const UInt64 bytes = gAllocations.size(mem, cookie);
+-        if (!bytes || !w || !h || w > 65535 || h > 65535 || (UInt64)w * 4 > pitch || (UInt64)pitch * h > bytes) return false;
++        if (!bytes || !w || !h || w > 65535 || h > 65535 || (UInt64)w * 4 > pitch || (UInt64)pitch * h > bytes) { gFlipRejSize++; return false; }
+         // A surface granted from system memory (plan 1: phys 0, no aperture window) cannot be scanned out directly --
+         // the display engine reads video memory and this allocation has none. Refusing here keeps that case out of
+         // NVKMS/RM: the family sees the refusal and composes into the framebuffer instead. Same answer as a policy
+         // refusal, so nothing downstream sees a new state.
+         if (fKms && !fKms->isVidmem(mem)) {
++            gFlipRejSysmem++;
+             if (fFlipRejects < 8) { fFlipRejects++;
+                 FBLOG("flipToMemory REFUSED %ux%u -- system-memory surface (%llu bytes), composing instead",
+                       w, h, (unsigned long long)bytes); }
+@@ -5200,9 +5690,10 @@
+         }
+     }
+     if (rcOut) *rcOut = -1;
+-    if (!fKms || !fDev || (!mem && !fSurf)) return false;
++    if (!fKms || !fDev || (!mem && !fSurf)) { gFlipRejHw++; return false; }
+     if (!mem) { w = fW; h = fH; pitch = fPitch; }
+     if (w != fW || h != fH || !pitch) {
++        gFlipRejMode++;
+         if (fFlipRejects < 8) { fFlipRejects++;
+             FBLOG("flipToMemory REFUSED %ux%u pitch %u -- the mode is %ux%u pitch %u",
+                   w, h, pitch, fW, fH, fPitch); }
+@@ -5230,7 +5721,7 @@
+         for (unsigned i = 0; i < 16; ++i) if (!fFlipCache[i].surf) { slot = i; break; }
+         if (slot == 16) for (unsigned i = 0; i < 16; ++i)
+             if (fFlipCache[i].surf != fFrontSurf) { slot = i; break; }
+-        if (slot == 16 || !cacheable) return false;
++        if (slot == 16 || !cacheable) { gFlipRejSlot++; return false; }
+         NVFlipEntry &entry = fFlipCache[slot];
+         if (entry.surf) {
+             // Until the latest flip has landed, the panel may still be scanning the front before it, which is one of

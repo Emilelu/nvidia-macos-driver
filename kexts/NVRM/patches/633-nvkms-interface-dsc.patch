@@ -1,0 +1,30 @@
+--- a/src/nvidia-modeset/interface/nvkms-api-types.h
++++ b/src/nvidia-modeset/interface/nvkms-api-types.h
+@@ -850,4 +850,15 @@
+     NVKMS_ALLM_MODE_ENABLED_FORCED  = 2, /* ALLM bit always 1 (requires EDID cap) */
+ };
+ 
++/* 2026-12-09: DSC description carried from the client (kapi) to the kernel side, so a mode that needs
++ * Display Stream Compression can actually ask for it. All zeros = disabled, which is what every client
++ * sends today. */
++struct NvKmsDscInfo {
++    NvU32 type;
++    NvU32 sliceCount;
++    NvU32 possibleSliceCountMask;
++    NvU32 bitsPerPixelX16;
++    NvU8  pps[128];
++};
++
+ #endif /* NVKMS_API_TYPES_H */
+--- a/src/nvidia-modeset/interface/nvkms-api.h
++++ b/src/nvidia-modeset/interface/nvkms-api.h
+@@ -2004,6 +2004,9 @@
+     /*! The above mode will be validated, using these validation parameters. */
+     struct NvKmsModeValidationParams modeValidationParams;
+ 
++    /*! 2026-12-09 DSC settings for this head; all zeros means "no DSC". */
++    struct NvKmsDscInfo dscInfo;
++
+     /*!
+      * The region within the raster timings that should contain an image.
+      * This is only used when viewPortOutSpecified is TRUE.  Otherwise, the

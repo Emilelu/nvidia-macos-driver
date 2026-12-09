@@ -1,0 +1,45 @@
+--- a/src/nvidia-modeset/kapi/interface/nvkms-kapi.h
++++ b/src/nvidia-modeset/kapi/interface/nvkms-kapi.h
+@@ -367,6 +367,15 @@
+         NvBool surfaceChanged : 1;
+         NvBool dstXYChanged   : 1;
+     } flags;
++};
++
++/* 2026-12-09: DSC request for one head. Zeroed = disabled (the only thing any client sends today). */
++struct NvKmsKapiDscInfo {
++    NvU32 type;
++    NvU32 sliceCount;
++    NvU32 possibleSliceCountMask;
++    NvU32 bitsPerPixelX16;
++    NvU8  pps[128];
+ };
+ 
+ struct NvKmsKapiHeadModeSetConfig {
+@@ -393,6 +402,9 @@
+ 
+     struct NvKmsKapiDisplayMode mode;
+ 
++    /*! 2026-12-09 DSC request; all zeros means "no DSC". */
++    struct NvKmsKapiDscInfo dscInfo;
++
+     NvBool vrrEnabled;
+ 
+     struct {
+--- a/src/nvidia-modeset/kapi/src/nvkms-kapi.c
++++ b/src/nvidia-modeset/kapi/src/nvkms-kapi.c
+@@ -3475,6 +3475,14 @@
+         }
+ 
+         NvKmsKapiDisplayModeToKapi(&headModeSetConfig->mode, &paramsHead->mode);
++        /* 2026-12-09: carry the client's DSC request through to the kernel side. All zeros (today's only
++         * value) leaves DSC off, so this changes nothing until a client fills it in. */
++        paramsHead->dscInfo.type = headModeSetConfig->dscInfo.type;
++        paramsHead->dscInfo.sliceCount = headModeSetConfig->dscInfo.sliceCount;
++        paramsHead->dscInfo.possibleSliceCountMask = headModeSetConfig->dscInfo.possibleSliceCountMask;
++        paramsHead->dscInfo.bitsPerPixelX16 = headModeSetConfig->dscInfo.bitsPerPixelX16;
++        nvkms_memcpy(paramsHead->dscInfo.pps, headModeSetConfig->dscInfo.pps,
++                     sizeof(paramsHead->dscInfo.pps));
+ 
+         /*
+          * A mode RGB cannot carry but hardware YUV 4:2:0 can (see Y420HwValidateMode) is set as such: the same

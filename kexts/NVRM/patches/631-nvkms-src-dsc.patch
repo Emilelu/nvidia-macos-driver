@@ -1,0 +1,164 @@
+--- a/src/nvidia-modeset/src/dp/nvdp-connector.cpp
++++ b/src/nvidia-modeset/src/dp/nvdp-connector.cpp
+@@ -653,7 +653,36 @@
+     }
+ 
+     ret = pDpLibConnector->connector->dpLinkIsModePossible(dpImpParams);
++    /* 2026-12-09: does the DP library actually enable DSC for this mode? Logged through nvEvoLog, which
++     * reaches debug.nvrm_log. */
++    {
++        static int dscLogged = 0;
++        if (dscLogged < 160) {
++            dscLogged++;
++            const DisplayPort::DscParams *p0 = (pDevEvo->numHeads > 0) ? dpImpParams.head[0].pDscParams : NULL;
++            const NVHwModeTimingsEvo *pT0 = (pParams->head[0].pTimings) ? pParams->head[0].pTimings : NULL;
++            nvEvoLog(EVO_LOG_WARN, "DPLIB modePossible: %ux%u pclk=%u ret=%d q=%d dsc=%d bppX16=%u slice=0x%x",
++                     pT0 ? (unsigned)nvEvoVisibleWidth(pT0) : 0u, pT0 ? (unsigned)nvEvoVisibleHeight(pT0) : 0u,
++                     pT0 ? (unsigned)pT0->pixelClockHz : 0u,
++                     (int)ret, (int)pParams->queryMode, p0 ? (int)p0->bEnableDsc : -1,
++                     p0 ? (unsigned)p0->bitsPerPixelX16 : 0u, p0 ? (unsigned)p0->sliceCountMask : 0u);
++        }
++    }
+ 
++    /* 2026-12-09 DSC diagnosis: nvEvoLog is always compiled (nvEvoLogDebug is not), so these reach the
++     * unified log through nvkms_log -> IOLog. One line per query is enough to see whether the DP library
++     * enabled DSC for the mode being validated (4K@152 needs it) and what it computed. */
++    {
++        static int logged = 0;
++        if (logged < 24) {
++            logged++;
++            const DisplayPort::DscParams *p0 = (pDevEvo->numHeads > 0) ? dpImpParams.head[0].pDscParams : NULL;
++            nvEvoLog(EVO_LOG_WARN, "DP-DSC query: modePossible=%d head0 bEnableDsc=%d bppX16=%u sliceMask=0x%x",
++                     (int)ret, p0 ? (int)p0->bEnableDsc : -1,
++                     p0 ? (unsigned)p0->bitsPerPixelX16 : 0u, p0 ? (unsigned)p0->sliceCountMask : 0u);
++        }
++    }
++
+     for (head = 0; head < pDevEvo->numHeads; head++) {
+         DisplayPort::DscParams *pDpDscParams =
+             dpImpParams.head[head].pDscParams;
+--- a/src/nvidia-modeset/src/dp/nvdp-device.cpp
++++ b/src/nvidia-modeset/src/dp/nvdp-device.cpp
+@@ -21,6 +21,7 @@
+  * DEALINGS IN THE SOFTWARE.
+  */
+ 
++#include "nvkms-utils.h"   // 2026-12-09: nvEvoLog (always compiled) for diagnostics
+ #include "dp/nvdp-device.h"
+ #include "nvdp-connector-event-sink.hpp"
+ #include "dp/nvdp-connector-event-sink.h"
+@@ -180,11 +181,23 @@
+ 
+ NvBool nvDPDpyIsDscPossible(const NVDpyEvoRec *pDpyEvo)
+ {
++    {
++        static int loggedIn = 0;
++        if (loggedIn < 12) { loggedIn++;
++            nvEvoLog(EVO_LOG_WARN, "DSC probe[entry]: usesDPLib=%d dpLibDevice=%p",
++                     (int)nvDpyUsesDPLib(pDpyEvo), (const void *)pDpyEvo->dp.pDpLibDevice); }
++    }
+     if (!nvDpyUsesDPLib(pDpyEvo) ||
+             (pDpyEvo->dp.pDpLibDevice == NULL)) {
+         return FALSE;
+     }
+-    return pDpyEvo->dp.pDpLibDevice->device->isDSCPossible();
++    {
++        static int logged = 0;
++        NvBool r = pDpyEvo->dp.pDpLibDevice->device->isDSCPossible();
++        if (logged < 8) { logged++;
++            nvEvoLog(EVO_LOG_WARN, "DSC probe: isDSCPossible -> %s", r ? "YES" : "no"); }
++        return r;
++    }
+ }
+ 
+ NvBool nvDPDpyGetDpcdRevision(const NVDpyEvoRec *pDpyEvo,
+--- a/src/nvidia-modeset/src/nvkms-modepool.c
++++ b/src/nvidia-modeset/src/nvkms-modepool.c
+@@ -39,6 +39,7 @@
+ #include "nvkms-api.h"
+ 
+ #include "dp/nvdp-connector-event-sink.h"
++#include "dp/nvdp-device.h"   // 2026-12-09: nvDPDpyIsDscPossible for the DSC diagnosis
+ 
+ typedef struct {
+     enum NvKmsModeSource source;
+@@ -1756,6 +1757,19 @@
+ 
+     const NvKmsDpyOutputColorFormatInfo supportedColorFormats =
+         nvDpyGetOutputColorFormatInfo(pDpyEvo);
++
++    /* 2026-12-09 DSC diagnosis step 2: ask the DP library whether this display can do DSC at all. Nothing
++     * calls this today, which is why every dscInfo stays DISABLED. Log only; behaviour is unchanged. */
++    {
++        static int dscProbeLogged = 0;
++        if (dscProbeLogged < 16) {
++            dscProbeLogged++;
++            const NvBool dscPossible = nvDPDpyIsDscPossible(pDpyEvo);
++            nvEvoLog(EVO_LOG_WARN, "DSC probe: mode '%s' %ux%u dscPossible=%d",
++                     modeName, (unsigned)pModeTimings->hVisible, (unsigned)pModeTimings->vVisible,
++                     (int)dscPossible);
++        }
++    }
+     NVDpyAttributeColor dpyColor;
+ 
+     if (modeName[0] == '\0') {
+--- a/src/nvidia-modeset/src/nvkms-modeset.c
++++ b/src/nvidia-modeset/src/nvkms-modeset.c
+@@ -232,6 +232,20 @@
+         return FALSE;
+     }
+ 
++    /* 2026-12-09 DSC diagnosis: nvGetHwModeTimings() is the LIVE per-head path the client's mode set
++     * goes through (the modepool ValidateMode() probes never fired). Log the client's dscInfo and the
++     * display's DSC capability here, once per head. */
++    {
++        static int dscLiveLogged = 0;
++        if (dscLiveLogged < 12) {
++            dscLiveLogged++;
++            nvEvoLog(EVO_LOG_WARN, "DSC live: %ux%u dscType %u dpPossible %d dscPassThrough %d",
++                     (unsigned)pRequestHead->mode.timings.hVisible,
++                     (unsigned)pRequestHead->mode.timings.vVisible,
++                     (unsigned)pRequestHead->dscInfo.type,
++                     (int)nvDPDpyIsDscPossible(pDpyEvo), (int)dscPassThrough);
++        }
++    }
+     nvkms_memset(pTimings, 0, sizeof(*pTimings));
+ 
+     if (!nvConstructHwModeTimingsEvo(pDpyEvo,
+@@ -1570,6 +1584,19 @@
+             timingsParams[head].pixelDepth =
+                 nvEvoDpyColorToPixelDepth(&pProposedApiHead->attributes.color);
+             timingsParams[head].pTimings = &pProposedHead->timings;
++            /* 2026-12-09 DSC diagnosis: this is the point where a mode set decides whether DSC is on.
++             * Log the client's dscInfo and what the DP library says about this display, once per head. */
++            {
++                static int dscAtModeset = 0;
++                if (dscAtModeset < 16) {
++                    dscAtModeset++;
++                    NVDpyEvoPtr pDpyForDsc =
++                        nvGetOneArbitraryDpyEvo(pProposedApiHead->dpyIdList, pProposedDisp);
++                    nvEvoLog(EVO_LOG_WARN, "DSC at modeset: head %u dscType %d dpPossible=%d",
++                             (unsigned)head, (int)pProposedApiHead->dscInfo.type,
++                             pDpyForDsc ? (int)nvDPDpyIsDscPossible(pDpyForDsc) : -1);
++                }
++            }
+             timingsParams[head].enableDsc = (pProposedApiHead->dscInfo.type !=
+                 NV_DSC_INFO_EVO_TYPE_DISABLED);
+             timingsParams[head].dscSliceCount =
+--- a/src/nvidia-modeset/src/nvkms.c
++++ b/src/nvidia-modeset/src/nvkms.c
+@@ -4887,6 +4887,14 @@
+     const NvU64 paramsAddress,
+     const size_t paramSize)
+ {
++    /* 2026-12-09: map the live ioctl path. Which operations does this port actually use? Log the first 40. */
++    {
++        static int ioctlLogged = 0;
++        if (ioctlLogged < 40) {
++            ioctlLogged++;
++            nvEvoLog(EVO_LOG_WARN, "IOCTL: op %u size %u", (unsigned)cmdOpaque, (unsigned)paramSize);
++        }
++    }
+     static const struct {
+ 
+         NvBool (*proc)(struct NvKmsPerOpen *pOpen, void *pParamsVoid);
