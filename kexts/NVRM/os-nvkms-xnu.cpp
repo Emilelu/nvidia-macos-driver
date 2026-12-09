@@ -157,6 +157,13 @@ static NvBool kms_ioctl_common(struct nvkms_per_open *popen, NvU32 cmd, NvU64 ad
     if (haveOpen && (pmReady = kms_pm_wait_locked(tryPm, kKmsPmWaitMs))) ret = nvKmsIoctl(popen->data, cmd, address, size);
     pmState = gKmsPmState;
     IOLockUnlock(gKmsLock);
+    /* 2026-12-09: instrumented AFTER the lock is released. Every kapi call the framebuffer makes lands here; if
+     * this stays silent then the client talks to NVKMS some other way. Log the first 40 commands. */
+    {
+        static volatile SInt32 n = 0;
+        const SInt32 k = OSIncrementAtomic(&n) + 1;
+        if (k <= 40) IOLog("NVRM-xnu: kapi ioctl %u size %zu -> %d\n", (unsigned)cmd, size, (int)ret);
+    }
     if (!ret) {
         // Mode sets count apart: a flood of refused flips or cursor images must not use up the lines for the one
         // refusal that leaves WindowServer without a display.
@@ -331,11 +338,38 @@ int nvkms_snprintf(char *str, size_t size, const char *format, ...)
     va_list ap; va_start(ap, format); int r = vsnprintf(str, size, format, ap); va_end(ap); return r;
 }
 int nvkms_vsnprintf(char *str, size_t size, const char *format, va_list ap) { return vsnprintf(str, size, format, ap); }
+/* 2026-12-09: kernel-side log ring. The unified log drops some kext messages (context/lock dependent), and a
+ * probe that never shows up is useless. Everything NVKMS logs is also kept here, last 16 KiB, readable through
+ * debug.nvrm_log. */
+static char gLogRing[16384];
+static volatile SInt32 gLogUsed = 0;
+
+extern "C" void nvkms_xnu_log_ring(const char *msg, const char *lvl, const char *prefix)
+{
+    const SInt32 n = gLogUsed;
+    if (n < 0 || n >= (SInt32)sizeof(gLogRing) - 96) gLogUsed = 0;   /* wrap: start over, simplest and safe */
+    SInt32 off = gLogUsed;
+    char tmp[160];
+    int k = snprintf(tmp, sizeof tmp, "%s %s%s\n", lvl, prefix ? prefix : "", msg ? msg : "");
+    if (k <= 0) return;
+    if (k > 100) k = 100;
+    for (int i = 0; i < k; i++) gLogRing[off + i] = tmp[i];
+    gLogRing[off + k] = 0;
+    gLogUsed = off + k;
+}
+
+extern "C" size_t nvkms_xnu_log_ring_copy(char **out)
+{
+    *out = gLogRing;
+    return (size_t)(gLogUsed > 0 ? gLogUsed : 0);
+}
+
 void nvkms_log(const int level, const char *gpuPrefix, const char *msg)
 {
     const char *lvl = level == NVKMS_LOG_LEVEL_ERROR ? "ERROR" : level == NVKMS_LOG_LEVEL_WARN ? "WARN" : "INFO";
     kprintf("NVKMS %s: %s%s\n", lvl, gpuPrefix ? gpuPrefix : "", msg);
     IOLog("NVKMS %s: %s%s\n", lvl, gpuPrefix ? gpuPrefix : "", msg);
+    nvkms_xnu_log_ring(msg, lvl, gpuPrefix);
 }
 
 struct nvkms_ref_ptr { volatile SInt32 refcnt; void *ptr; };

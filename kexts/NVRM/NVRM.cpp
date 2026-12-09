@@ -223,6 +223,19 @@ private:
 extern "C" { extern volatile int nv_xnu_in_isr; extern volatile thread_t nv_xnu_isr_thread; void nv_xnu_dump_live_allocs(void); }
 static volatile unsigned long gNvIsrCount = 0, gNvIsrHandled = 0;
 // Read from a shell (also over SSH while the screen is frozen): do GPU interrupts still arrive and get handled?
+
+/* 2026-12-09: the NVKMS archive this kext links is built by a clang that emits calls to ___x86_return_thunk
+ * even with -mfunction-return=keep, and the kernel collection exports no such symbol -- kmutil then fails to
+ * bind every call site and the cache (and so this kext) never becomes the one that boots. Define the thunk
+ * here (it is just a return), so those references resolve inside the kext and no external bind is needed. */
+__asm__(
+    ".text\n"
+    ".globl ___x86_return_thunk\n"
+    ".p2align 4\n"
+    "___x86_return_thunk:\n"
+    "retq\n"
+    ".p2align 4\n");
+
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_isr_count, CTLFLAG_RD, (int64_t *)&gNvIsrCount, "GPU MSIs taken");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_isr_handled, CTLFLAG_RD, (int64_t *)&gNvIsrHandled, "GPU MSIs RM claimed");
 static volatile SInt64 gNvEvtPosts = 0, gNvEvtMatched = 0, gNvEvtWaits = 0, gNvEvtSlept = 0;
@@ -239,6 +252,19 @@ static int      gNvPmUsers;
 static bool     gNvPmClosed;
 static thread_t gNvPmOwner;
 static SInt64   gNvPmWaited;
+extern "C" size_t nvkms_xnu_log_ring_copy(char **out);
+static int nvrmLogSysctl SYSCTL_HANDLER_ARGS;
+static int nvrmLogSysctl SYSCTL_HANDLER_ARGS
+{
+    char *buf = NULL;
+    size_t len = nvkms_xnu_log_ring_copy(&buf);
+    char *p = buf ? buf : (char *)"";
+    (void)arg1; (void)arg2;
+    return sysctl_handle_string(oidp, p, (int)len, req);
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvrm_log, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
+            nvrmLogSysctl, "A", "NVKMS/NVRM kernel log ring (last 16 KiB)");
+
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pm_waited, CTLFLAG_RD, &gNvPmWaited, "RM calls that waited for a GPU resume");
 extern "C" int nv_xnu_pm_enter(void)
 {
@@ -742,6 +768,7 @@ bool NVRM::startGPU(IOService *provider)
             sysctl_register_oid(&sysctl__debug_nvrm_isr_count); sysctl_register_oid(&sysctl__debug_nvrm_isr_handled);
             sysctl_register_oid(&sysctl__debug_nvrm_evt_posts); sysctl_register_oid(&sysctl__debug_nvrm_evt_waits);
             sysctl_register_oid(&sysctl__debug_nvrm_pm_waited);
+            sysctl_register_oid(&sysctl__debug_nvrm_log);
         }
     }
     UInt8 bus = fPCI->getBusNumber(), dev = fPCI->getDeviceNumber(), fn = fPCI->getFunctionNumber();

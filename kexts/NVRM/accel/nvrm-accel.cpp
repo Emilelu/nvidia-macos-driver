@@ -183,6 +183,45 @@ public:
         if (gEnableAccel) gEnableAccel("displayModeDidChange");
         return true;
     }
+    // 2026-12-08: 反汇编确认基类的 initScanoutResource 是空桩（xorl %eax,%eax; retq，返回 false），
+    // 所以"加速扫描"必须在这里把活交给对应显示管。家族把管子存在 machine+0x88 的数组里（数量在 +0x108），
+    // 每根管子 +0x98 是它驱动的 IOFramebuffer；管子的 initFramebufferResource 早已实现（走
+    // askFramebufferForScanout + createVidMemory），只是从来没人调用它。
+    unsigned fScanoutOK = 0;
+    IOAccelLegacyDisplayPipe *pipeFor(IOFramebuffer *fb) {
+        uint8_t *dm = (uint8_t *)this;
+        const uint32_t n = *(const volatile uint32_t *)(dm + 0x108);
+        if (n == 0 || n > 16) return nullptr;
+        for (uint32_t i = 0; i < n; i++) {
+            uint8_t *q = *(uint8_t *const volatile *)(dm + 0x88 + 8 * i);
+            if (!q) continue;
+            if (*(void *const volatile *)(q + 0x98) != (void *)fb) continue;
+            return (IOAccelLegacyDisplayPipe *)q;
+        }
+        return nullptr;
+    }
+    bool initScanoutResource(unsigned int idx, unsigned int cnt, IOFramebuffer *fb, IOAccelResource2 *res) APPLE_KEXT_OVERRIDE {
+        IOAccelLegacyDisplayPipe *p = pipeFor(fb);
+        if (!p) { ALOG("DM initScanoutResource head %u: no pipe drives fb %p -> false", idx, fb); return false; }
+        IOAccelMemory *m = p->initFramebufferResource(idx, res);
+        ALOG("DM initScanoutResource head %u fb %p -> %p (pipe answered)", idx, fb, m);
+        if (m) fScanoutOK |= (1u << (idx & 31));
+        return m != nullptr;
+    }
+    void destroyScanoutResource(unsigned int idx, unsigned int cnt, IOFramebuffer *fb, IOAccelResource2 *res) APPLE_KEXT_OVERRIDE {
+        IOAccelLegacyDisplayPipe *p = pipeFor(fb);
+        if (p) p->destroyFramebufferResource(idx, res);
+        fScanoutOK &= ~(1u << (idx & 31));
+    }
+    bool isCurrentFramebufferModeAcceleratorBacked(unsigned int idx) APPLE_KEXT_OVERRIDE {
+        const bool ok = (fScanoutOK & (1u << (idx & 31))) != 0;
+        ALOG("DM isCurrentFramebufferModeAcceleratorBacked(%u) -> %d", idx, ok);
+        return ok;
+    }
+    void found_framebuffer(IOFramebuffer *fb) APPLE_KEXT_OVERRIDE {
+        ALOG("DM found_framebuffer %p", fb);
+        IOAccelLegacyDisplayMachine::found_framebuffer(fb);
+    }
 };
 OSDefineMetaClassAndStructors(NVDisplayMachine, IOAccelLegacyDisplayMachine)
 #define NV_PRIVATE_VA_BASE  0x800000000000ull
