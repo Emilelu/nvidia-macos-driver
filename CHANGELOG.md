@@ -1,3 +1,7 @@
+## GeekAudio 3.4.1 Revision 4
+
+- Add opt-in S3 wake recovery for NVIDIA PCIe and internal eDP.
+
 ## Fork changes after 3.3 (unreleased)
 
 - Zink's `GL_VERSION` carries a build identifier, so Chromium and CEF apps discard GPU caches from an earlier

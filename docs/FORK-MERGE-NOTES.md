@@ -1,5 +1,18 @@
 # Retained fork changes for upstream merges
 
+## GeekAudio 3.4.1 Revision 4, 2026-12-11
+
+Port the [S3 eDP wake fix by xnpty](https://github.com/xnpty/S3-eDP-Wake-Fix/commit/55348bbeaddba50045cdd44acd5e268aa320863c)
+from HighDelay baseline `c14b4fed`. The patch is opt-in through `nvrms3fix=1` (legacy `nvrmloqs3=1`).
+A system S3 wake with Deep Idle explicitly disabled can retry PCIe recovery and restore the saved discrete ACPI
+panel route. NVRMFB reuses a validated internal eDP EDID only after the matching GPU wake notification and within
+five seconds. External monitors continue through normal hotplug discovery because the display handle can be
+reused by a different monitor. The existing RTD3 resume path keeps its own timing.
+
+Build NVRM and NVRMFB together. Preserve the published Sequoia and Tahoe NVAccel companions.
+The original Lenovo LOQ RTX 4050 result applies to the author's build. Host tests and the isolated kernel collection
+check cover this port. Physical laptop S3 wake still needs verification on this revision.
+
 ## GeekAudio 3.4.1 Revision 3, 2026-12-11
 
 Revision 3 replaces the stale NVRM executable in the Revision 2 full package. The source already contained the
