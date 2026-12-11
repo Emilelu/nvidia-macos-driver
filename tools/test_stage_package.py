@@ -260,8 +260,7 @@ class StagePackage(unittest.TestCase):
         self.assert_unchanged()
         for name in ("uninstall.sh", "nullmoth-runtime-check.sh", "nullmoth-runtime-check", "VERSION"):
             self.assertEqual((self.output / name).read_bytes(), (self.base / name).read_bytes())
-        for name in ("install.sh", "Verify.command", "fw_fetch.sh"):
-            self.assertEqual((self.output / name).read_bytes(), (ROOT / "package" / name).read_bytes())
+        self.assertEqual((self.output / "install.sh").read_bytes(), (self.base / "install.sh").read_bytes())
         self.assertFalse((self.output / "Library/GPUBundles/NVIDIAShared.bundle").exists())
         self.assertEqual((self.output / STAGE.PLUGIN / "Contents/MacOS/NVMTLDriver").read_bytes(), b"new plugin")
         self.assertEqual((self.output / STAGE.BUNDLED_TRANSLATOR).read_bytes(),

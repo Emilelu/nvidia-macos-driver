@@ -304,8 +304,10 @@ class PackageZinkTests(unittest.TestCase):
             self.assertEqual(sha, pkg.base_tools.digest(self.out/'Library/NullMoth/kexts'/major/'NVAccel.kext/Contents/MacOS/NVAccel'))
         for command in ('Install.command', 'Verify.command', 'Uninstall.command'):
             self.assertTrue((self.out / command).stat().st_mode & 0o111)
-        self.assertTrue((self.out / 'fw_fetch.sh').stat().st_mode & 0o111)
-        self.assertFalse((self.out / 'Users/Shared/nvfw').exists())
+        self.assertEqual(
+            (self.out / 'Users/Shared/nvfw/nvidia/620.70.06/gsp_tu10x.bin').read_bytes(),
+            b'firmware',
+        )
         self.assertFalse((self.out / 'Library/GPUBundles/NVIDIAShared.bundle').exists())
         entries = {}
         for row in (self.out / 'SHA256SUMS').read_text().splitlines():
@@ -452,7 +454,7 @@ class PackageZinkTests(unittest.TestCase):
 
     def test_missing_firmware_version_cannot_publish_a_package(self):
         self.firmware = self.firmware.replace('620.70.06', '999.0')
-        with self.assertRaisesRegex(ValueError, 'firmware requirements do not match'):
+        with self.assertRaisesRegex(ValueError, 'missing regular file'):
             self.stage()
         self.assertFalse(self.out.exists())
         self.unchanged()
