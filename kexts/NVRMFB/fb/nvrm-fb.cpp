@@ -100,7 +100,7 @@ extern "C" {
 #define NVRM_SS_KERNEL_ABI 1
 #include "../../NVRM/nvrm_surfshare_abi.h"
 #ifndef NVRM_COPY_GPU_DEFAULT
-#define NVRM_COPY_GPU_DEFAULT 2 // 0 off, 1 forced, 2 validated PCI IDs only
+#define NVRM_COPY_GPU_DEFAULT 0
 #endif
 #include "nvrm-dvi-modes.h"
 #include "nvrm-sdr-depth.h"
@@ -3924,22 +3924,10 @@ static IOPMPowerState kFBPowerStates[2] = {
     { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
     { kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
 };
-// Only publish the provider for opted-in buffered flips. Preserve explicit
-// build overrides and require a positive PCI match for the generic build.
-static bool nvrmCopyGpuProvider(IOService *provider)
+// Only publish the provider for opted-in buffered flips, and only when the build enables it.
+static bool nvrmCopyGpuProvider(IOService *)
 {
-    if (NVRM_COPY_GPU_DEFAULT != 2) return NVRM_COPY_GPU_DEFAULT == 1;
-    for (IOService *nub = provider; nub; nub = nub->getProvider()) {
-        if (!nub->metaCast("IOPCIDevice")) continue;
-        OSData *vendor = OSDynamicCast(OSData, nub->getProperty("vendor-id"));
-        OSData *device = OSDynamicCast(OSData, nub->getProperty("device-id"));
-        if (!vendor || !device || vendor->getLength() != 4 || device->getLength() != 4) return false;
-        NvU32 vid = 0, did = 0;
-        nvu_copy(&vid, vendor->getBytesNoCopy(), 4);
-        nvu_copy(&did, device->getBytesNoCopy(), 4);
-        return vid == 0x10de && did == 0x2206; // RTX 3080
-    }
-    return false;
+    return NVRM_COPY_GPU_DEFAULT != 0;
 }
 static void nvrmDiscoverBar1(IOService *provider, NvU64 *length, NvU64 *base)
 {
