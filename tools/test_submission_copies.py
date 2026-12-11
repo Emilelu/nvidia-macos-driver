@@ -140,6 +140,7 @@ submission_fixture = r"""
 #include <mach/mach_time.h>
 #include <time.h>
 #include "nvmtl_writer_handoff.h"
+#include "nvrm_surfshare_abi.h"
 @interface NVMTLComputePipelineState : NSObject { @public struct { uint32_t compute_readonly_slots; } _p; } @end
 @implementation NVMTLComputePipelineState @end
 @interface NVMTLEvent : NSObject @end
@@ -201,13 +202,6 @@ static BOOL nvmtl_native_shared_event(id event) { (void)event; return NO; }
 static void nvmtl_request_wait_notification(NVMTLSubmissionPart *part) { (void)part; }
 static int nvmtl_compositor_wait_trace_enabled(void) { return 0; }
 static uint64_t nvmtl_global_trace_id(id object) { (void)object; return 0; }
-enum {
-    NVRM_SS_PLANE_GPU_GROUP_BEGIN = 1,
-    NVRM_SS_PLANE_GPU_GROUP_JOIN,
-    NVRM_SS_PLANE_GPU_GROUP_READY,
-    NVRM_SS_PLANE_GPU_GROUP_PUBLISH,
-    NVRM_SS_PLANE_GPU_GROUP_ABORT,
-};
 static BOOL nvmtl_frame_trace_enabled(void) { return NO; }
 static BOOL nvmtl_frame_trace_surface_handoff_identity(NVMTLTexture *texture, uint32_t *surfaceID,
         uint32_t *plane, uintptr_t *backing, uint32_t *route) {
@@ -515,7 +509,7 @@ with tempfile.TemporaryDirectory() as directory:
 
     (path / 'submission.m').write_text(fixture + access + '\n' + shared_copy + '\n' + helper + sync + removed_error +
                                       submission_fixture.replace('/*WS*/', ws) + prepare + ahead + advance + submission_checks)
-    subprocess.run(['clang', '-fobjc-arc', '-I', str(root / 'plugin'), '-framework', 'Foundation', '-framework', 'IOSurface',
+    subprocess.run(['clang', '-fobjc-arc', '-I', str(root / 'plugin'), '-I', str(root / 'kexts/NVRM'), '-framework', 'Foundation', '-framework', 'IOSurface',
                     '-framework', 'Metal', str(path / 'submission.m'), '-o', str(path / 'submission')], check=True)
     for half in ('1', '0'):
         env = dict(os.environ, KERNEL_HALF=half)
