@@ -1,5 +1,18 @@
 # Retained fork changes for upstream merges
 
+## GeekAudio 3.4.1 Revision 3, 2026-12-11
+
+Revision 3 replaces the stale NVRM executable in the Revision 2 full package. The source already contained the
+utilization recovery policy, but the package carried a binary built before that policy was restored. A 510 ms RM
+query then hit the old permanent 500 ms cutoff and removed the utilization fields from `PerformanceStatistics`
+for the rest of the boot.
+
+Rebuild NVRM from the release source with the current `kexts/NVRM` tree. Queries between 500 ms and 3 seconds now
+schedule the existing 30-second cooldown and retry. The 3-second hard stop remains. The corrected signed candidate
+has SHA-256 `95a036439d1cd29e1f85c065a608e8db901136e2aed8aae1a87c1ec32704c800` and UUID
+`9B5D463E-B63A-3D38-A884-F5513A6EB09D`. `tools/test_utilization_hang.py` rejects the old cutoff and passes the
+production cooldown, recovery and hard-stop checks.
+
 ## Direct DisplayPort DDC over AUX I2C, 2026-12-11
 
 Keep the [HighDelay PR #57](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/57) route for chip-connected
