@@ -46,22 +46,26 @@ struct NVRMNVDAFramebuffer {
     IOWorkLoop *getWorkLoop() { return nullptr; }
     void scheduleDdcProbe(unsigned) {}
     bool modeOk; unsigned long long fEnableAbs = 0; bool fHotplugBorn = true, fConnectFired = false; unsigned fIndex = 0;
-    bool fDpyLost = false;
     int notified = 0, audio = 0;
     explicit NVRMNVDAFramebuffer(bool ok) : modeOk(ok) {}
-    bool applyMode() { return modeOk; }
+    bool fStandby = false;
+    int modesets = 0;
+    bool applyMode() { ++modesets; return modeOk; }
     void refreshDisplayAudioProperties() { audio++; }
     void notifyConnectionChanged(int) { notified++; }
     IOReturn enableController();
 };
 IOReturn NVRMNVDAFramebuffer::enableController() BODY
 int main() {
-    NVRMNVDAFramebuffer good(true), bad(false), offline(false);
-    offline.fDpyLost = true;
-    IOReturn g = good.enableController(), b = bad.enableController(), o = offline.enableController();
-    printf("RESULT good=%#x bad=%#x offline=%#x good_notified=%d bad_notified=%d bad_audio=%d"
-           " offline_notified=%d offline_audio=%d\n", (unsigned)g, (unsigned)b, (unsigned)o,
-           good.notified, bad.notified, bad.audio, offline.notified, offline.audio);
+    NVRMNVDAFramebuffer good(true), bad(false);
+    NVRMNVDAFramebuffer reserved(true);
+    reserved.fStandby = true;
+    IOReturn standby = reserved.enableController();
+    printf("offline=%d modesets=%d notify=%d audio=%d enable_abs=%llu\n", standby, reserved.modesets,
+           reserved.notified, reserved.audio, reserved.fEnableAbs);
+    IOReturn g = good.enableController(), b = bad.enableController();
+    printf("RESULT good=%#x bad=%#x good_notified=%d bad_notified=%d bad_audio=%d\n", (unsigned)g, (unsigned)b,
+           good.notified, bad.notified, bad.audio);
     return 0;
 }
 '''
@@ -77,11 +81,14 @@ def run(src):
     return subprocess.run([str(d / "t")], capture_output=True, text=True, timeout=30).stdout
 
 
-out = run((ROOT / SRC).read_text())
+source = (ROOT / SRC).read_text()
+out = run(source)
+arm("an offline reserved framebuffer opens without programming or announcing a head",
+    "offline=0 modesets=0 notify=0 audio=0" in out, out)
+arm("a standby framebuffer keeps its delayed-open timestamp clear", "enable_abs=0" in out, out)
 arm("a framebuffer whose boot mode set worked opens", "good=0 " in out, out)
-arm("a reserved offline framebuffer opens", "offline=0 " in out, out)
-arm("  without publishing connection or audio", "offline_notified=0 offline_audio=0" in out, out)
-arm("a connected framebuffer stays open after a rejected boot modeset", "bad=0" in out, out)
+arm("a framebuffer whose boot mode set failed still opens (no dead framebuffer, no WindowServer abort)", "bad=0 " in out, out)
+arm("  and says so in the log", "the boot mode set failed -- opening anyway" in out, out)
 arm("  and does not announce a hot-plugged display it never lit", "bad_notified=0" in out and "good_notified=1" in out, out)
 arm("  nor publish its audio properties", "bad_audio=0" in out, out)
 

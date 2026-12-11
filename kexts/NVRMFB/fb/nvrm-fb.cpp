@@ -695,6 +695,11 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     IOService *pciNub();
     IOMemoryDescriptor *fBarMem = nullptr; IOMemoryMap *fBarMap = nullptr;
     void *fBarKva = nullptr; NvU64 fBarLen = 0;
+    bool fStandby = false;
+    bool fStandbyStarted = false;   // protected by startLock()
+    bool selectInitialMode(NvKmsKapiDisplay display, NvU64 bytes, unsigned alignment,
+                           NvKmsKapiDisplayMode &mode);
+    bool activateStandby();
     bool fSpareIndex = false;   // kapiInit stopped because this index has no display to drive (expected, not a failure)
     void surveyBar1();
     bool fConsoleAperture = false;
@@ -800,11 +805,6 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     // This instance exists because a display appeared after boot (see gNDpyBoot), and its connect handler has already
     // been fired once -- see connectNotifyFire and enableController.
     bool fHotplugBorn = false, fConnectFired = false;
-    bool fHotplugStarted = false;
-    bool fStandby = false;
-    bool selectInitialMode(NvKmsKapiDisplay display, NvU64 bytes, unsigned alignment,
-                           struct NvKmsKapiDisplayMode &mode);
-    bool activateStandby();
     volatile SInt32 fConnectOwed = 0;
     bool fEdidSwapped = false;
     void adoptSwappedDisplay();
@@ -937,13 +937,20 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     thread_call_t fReflip = nullptr;
     unsigned fReflips = 0; int fReflipRc = -99;
     enum {
-        kPrezeroMaxBuckets = 8,
-        kPrezeroPerBucket  = 4,
-        kPrezeroMaxSlots   = 32,
+        kPrezeroMaxBucketsCap = 12,
+        kPrezeroMaxSlotsCap   = 64,
     };
-    static constexpr NvU64 kPrezeroMinBar1  = 512ull << 20;
-    static constexpr NvU64 kPrezeroMaxBlock = 8ull << 20;
-    static constexpr NvU64 kPrezeroMaxBytes = 64ull << 20;
+    static constexpr NvU64 kPrezeroMinBar1   = 512ull << 20;
+    static constexpr NvU64 kPrezeroLargeBar1 = 2048ull << 20;
+    unsigned prezeroMaxBuckets() const { return fBarLen >= kPrezeroLargeBar1 ? 12u : 8u; }
+    unsigned prezeroPerBucket() const { return fBarLen >= kPrezeroLargeBar1 ? 6u : 4u; }
+    unsigned prezeroMaxSlots() const { return fBarLen >= kPrezeroLargeBar1 ? 64u : 32u; }
+    NvU64 prezeroMaxBlock() const { return fBarLen >= kPrezeroLargeBar1 ? (36ull << 20) : (8ull << 20); }
+    NvU64 prezeroMaxBytes() const {
+        if (fBarLen < kPrezeroLargeBar1) return 64ull << 20;
+        const NvU64 scaled = fBarLen / 32ull;
+        return scaled < (256ull << 20) ? scaled : (256ull << 20);
+    }
     struct NVPrezeroSlot {
         struct NvKmsKapiFunctionsTable *kms;
         struct NvKmsKapiDevice *dev;
@@ -959,10 +966,10 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     IOLock *fPrezeroLock = nullptr;
     IORecursiveLock *fPrezeroGateLock = nullptr;
     thread_call_t fPrezeroCall = nullptr;
-    NVPrezeroSlot fPrezeroSlots[kPrezeroMaxSlots] = {};
+    NVPrezeroSlot fPrezeroSlots[kPrezeroMaxSlotsCap] = {};
     unsigned fPrezeroCount = 0;
     NvU64 fPrezeroBytes = 0;
-    NVPrezeroBucket fPrezeroBuckets[kPrezeroMaxBuckets] = {};
+    NVPrezeroBucket fPrezeroBuckets[kPrezeroMaxBucketsCap] = {};
     uint64_t fPrezeroTick = 0;
     bool fPrezeroSuspended = false;
     bool fPrezeroWorking = false;
@@ -1007,6 +1014,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     IONotifier *fSleepTap = nullptr;
     volatile SInt32 fWillSleepOff = 0;
     static IOReturn sleepTap(OSObject *self, void *, IOFramebuffer *, IOIndex event, void *info);
+    IORecursiveLock *fDdcSinkLock = nullptr;
     bool fDpyLost = false;   // the connector is disconnected; re-sense after its EDID is restored
     // macOS can send an all-black output LUT while a connector is coming online.
     // After the connection settles, deliberate fades and blackouts work normally.
@@ -1123,18 +1131,17 @@ public:
     thread_call_t fDdcCheckCall = nullptr;
     NVRMBrightnessCheck fDdcCheck;
     UInt64 fDdcBatchUntil = 0;
-    IORecursiveLock *fDdcSinkLock = nullptr; // native DDC writes and changes to the sink; never taken by flips
     bool fDdcInFlight = false;
     bool fDdcPowered = false;
     bool fDdcSinkHasAudio = false;
     UInt32 fDdcSinkGeneration = 1;
-    UInt32 fDdcFastReadGeneration = 0;
     UInt64 fDdcPending = 0; // generation in high word, requested VCP value + 1 in low word
     UInt64 fDdcPendingAt = 0; // paired with fDdcPending under fFlipCacheLock
     UInt64 fDdcVolumePending = 0;
     UInt64 fDdcVolumePendingAt = 0;
     UInt64 fDdcWriteAfter = 0; // accessed while holding fDdcInFlight
     UInt32 fDdcBusyRetries = 0; // accessed only by the serial brightness callback
+    UInt32 fDdcFastReadGeneration = 0;
     void publishDdcBus();
     void publishDdcBrightness();
     static void ddcBrightnessFire(thread_call_param_t, thread_call_param_t);
@@ -1540,6 +1547,12 @@ void NVRMNVDAFramebuffer::surveyBar1()
     if (!shown) FBLOG("  BAR survey: NO structured region found in %llu MB", fBarLen >> 20);
     else        FBLOG("  BAR survey: %u structured region(s) listed above", shown);
 }
+static bool nvrmStandbyRequested()
+{
+    UInt32 enabled = 0;
+    return PE_parse_boot_argn("nvfbstandby", &enabled, sizeof enabled) && enabled == 1;
+}
+
 bool NVRMNVDAFramebuffer::kapiInit()
 {
     struct NvKmsKapiAllocateDeviceParams ap = {}; ap.gpuId = fGpuId; ap.privateData = this; ap.eventCallback = eventCallback;
@@ -1686,21 +1699,19 @@ bool NVRMNVDAFramebuffer::kapiInit()
     // boot) has fIndex >= gNDpyBoot, which is how it knows it is the new one.
     if (gNDpyBoot < 0) gNDpyBoot = gNDpy;
     if (gNDpy <= 0 || fIndex >= (unsigned)gNDpy) {
-        // Keep one offline framebuffer in the boot controller on Tahoe.
-        // WindowServer must open it before that controller handles hot-plug.
-        fStandby = version_major >= 25 && gNDpy > 0 && gNDpy == gNDpyBoot &&
-                   fIndex == (unsigned)gNDpy && fIndex < fNumHeads;
+        FBLOG("index %u: only %d display(s) connected -- nothing to drive, not starting", fIndex, gNDpy);
         fSpareIndex = gNDpy > 0;
+        // Tahoe opens the controller's framebuffers at boot. Publish one offline slot
+        // so its first real monitor can be brought online through the same framebuffer.
+        fStandby = version_major == 25 && nvrmStandbyRequested() && !gSurroundMask && gNDpy > 0 && gNDpy == gNDpyBoot &&
+                   fIndex == (unsigned)gNDpy && fIndex < fNumHeads;
         if (!fStandby) return false;
+        fHotplugBorn = false;
         fDpyLost = true;
-        // IOGraphics can map this aperture while it is offline. This timing
-        // only sizes the allocation and is never submitted to a connector.
-        auto &t = fMode.timings;
-        t.hVisible = 3840; t.hSyncStart = 4016; t.hSyncEnd = 4104; t.hTotal = 4400;
-        t.vVisible = 2160; t.vSyncStart = 2168; t.vSyncEnd = 2178; t.vTotal = 2250;
-        t.refreshRate = 60000; t.pixelClockHz = 594000000;
+        // This raster only sizes the offline aperture. It is never sent to a display.
+        fMode.timings.hVisible = 640;
+        fMode.timings.vVisible = 480;
     } else {
-        fHotplugBorn = (int)fIndex >= gNDpyBoot;
         struct nvrm_dpy_rec *r = &gDpy[fIndex];
         fDisplay = r->handle; fConnector = r->connector; fInternal = r->internal;
         fVrrSupported = r->vrr && vrrAllowed();
@@ -1729,8 +1740,7 @@ bool NVRMNVDAFramebuffer::kapiInit()
               (unsigned)gHeadsTaken);
     }
     if (!fStandby && !selectInitialMode(fDisplay, 0, pitchAlign, fMode)) {
-        FBLOG("no valid mode");
-        return false;
+        FBLOG("no valid mode"); return false;
     }
     if (gBootHead < 0 && fIndex == 0) fBootConsole = true;
     fKmsMode = fMode; fHaveKmsMode = !fStandby;
@@ -1761,10 +1771,10 @@ bool NVRMNVDAFramebuffer::kapiInit()
               gBootMode.timings.hVisible, gBootMode.timings.vVisible,
               fMode.timings.hVisible, fMode.timings.vVisible);
     }
-    {   // boot-arg nvfbhz=N: start on the preferred raster's highest NVKMS-validated refresh rate <= N instead of the
+    if (!fStandby) {   // boot-arg nvfbhz=N: start on the preferred raster's highest NVKMS-validated refresh rate <= N instead of the
         // EDID-preferred one, so WindowServer's first modeset is already that rate (nvrmfb_start_rate.h, issue #93).
         UInt32 wantHz = 0;
-        if (!fStandby && PE_parse_boot_argn("nvfbhz", &wantHz, sizeof wantHz) && wantHz >= 24) {
+        if (PE_parse_boot_argn("nvfbhz", &wantHz, sizeof wantHz) && wantHz >= 24) {
             const NvU64 pt = (NvU64)fMode.timings.hTotal * fMode.timings.vTotal;
             const NvU32 prefHz = pt ? (NvU32)((fMode.timings.pixelClockHz + pt / 2) / pt) : 0;
             // On the heap: 256 modes are ~20 KB, and as locals they would sit in kapiInit's frame on every start.
@@ -1796,9 +1806,9 @@ bool NVRMNVDAFramebuffer::kapiInit()
             }
         }
     }
-    if (!fStandby) validateInitialDviMode();
+    validateInitialDviMode();
     fW = fMode.timings.hVisible; fH = fMode.timings.vVisible;
-    {
+    if (!fStandby) {
         const struct NvKmsKapiDisplayModeTimings &k5t = fMode.timings;
         UInt32 k5[13] = { 0x4b350001u, k5t.pixelClockHz, k5t.hVisible, k5t.hSyncStart, k5t.hSyncEnd, k5t.hTotal, k5t.vVisible, k5t.vSyncStart,
                           k5t.vSyncEnd, k5t.vTotal, k5t.refreshRate, k5t.flags.hSyncNeg ? 0u : 1u, k5t.flags.vSyncNeg ? 0u : 1u };
@@ -1811,9 +1821,9 @@ bool NVRMNVDAFramebuffer::kapiInit()
     {
         fBootMode = fMode; fBootW = fW; fBootH = fH; fBootPitch = fPitch; fRasterW = fW; fRasterH = fH; fPitchAlign = pitchAlign;
         if (fStandby) {
+            fModesAllocSize = fAllocSize = nvrmfb_scanout_floor(fBarLen, pitchAlign, (unsigned)gNDpy + 1);
             fScalerMaxW = fRasterMaxW = fW;
             fScalerMaxH = fH;
-            fModesAllocSize = fAllocSize = fSize;
         } else {
             computeScanoutCaps(pitchAlign);
         }
@@ -1868,7 +1878,7 @@ bool NVRMNVDAFramebuffer::kapiInit()
             fAllocSize = fModesAllocSize; mp.size = fModesAllocSize;
             fMem = fKms->allocateMemory(fDev, &mp);
         }
-        if (!fMem && mp.size != fSize) {
+        if (!fMem && !fStandby && mp.size != fSize) {
             FBLOG("%s: allocateMemory(%llu) for scaled modes failed -- falling back to the boot size %llu (no mode above %ux%u)",
                   what, (unsigned long long)mp.size, fSize, fW, fH);
             fAllocSize = fSize; fScalerMaxW = fW; fScalerMaxH = fH; fRasterMaxW = fW; mp.size = fSize;
@@ -1943,10 +1953,13 @@ bool NVRMNVDAFramebuffer::kapiInit()
         if (consoleSilenced && !consolePaused && getPlatform()) getPlatform()->setConsoleInfo(0, kPEEnableScreen);
         return false;
     }
-    if (!fStandby) {
-        publishTimingCaps();
-        publishStartupTiming();
+    if (fStandby) {
+        // The full aperture may be mapped before a monitor attaches.
+        bzero(fKva, fMemBytes);
+        return true;
     }
+    publishTimingCaps();
+    publishStartupTiming();
     struct NvKmsKapiCreateSurfaceParams sp = {};
     sp.planes[0].memory = fMem; sp.planes[0].offset = 0; sp.planes[0].pitch = fPitch;
     sp.width = fW; sp.height = fH; sp.format = NvKmsSurfaceMemoryFormatX8R8G8B8;
@@ -2145,32 +2158,6 @@ void NVRMNVDAFramebuffer::connectNotifyFire(thread_call_param_t p0, thread_call_
     if (!me) return;
     NVRMCallReference callReference(me);
     if (OSAddAtomic(0, &me->fStopping)) return;
-    if (!me->fConnect.proc && me->fHotplugBorn && !me->fEnableAbs &&
-        __atomic_load_n(&me->fHotplugStarted, __ATOMIC_ACQUIRE) && !me->fDpyLost &&
-        me->getProperty("IOAccelIndex") && me->getProperty("IOAccelTypes")) {
-        // Running WindowServer may not open a new framebuffer. Initialize
-        // the graphics family after its accelerator publishes the binding.
-        // The server still creates and owns its normal user client.
-        const IOReturn result = me->IOFramebuffer::open();
-        FBLOG("fb%u: opening late framebuffer through IOGraphics -> 0x%x", me->fIndex, result);
-        if (result == kIOReturnSuccess && me->fConnect.proc) {
-            NVRMNVDAFramebuffer *primary = nullptr;
-            {
-                NVRMDisplayGate gate;
-                if (gate.valid() && gFBs[0] && gFBs[0] != me) {
-                    primary = gFBs[0];
-                    primary->retain();
-                }
-            }
-            if (primary) {
-                primary->notifyConnectionChanged(100);
-                primary->release();
-            }
-            // enableController scheduled this framebuffer's notification
-            // before open() installed the connect handler.
-            return;
-        }
-    }
     if (!me->fConnect.proc) {
         // IOFramebuffer::open registers the connect handler after enableController, and on a display plugged in after
         // boot the open can take longer than the 1.5 s delay. Dropping the notification here left such a display dark
@@ -2503,7 +2490,7 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
             }
             for (unsigned f = 0; f < sizeof gFBs / sizeof gFBs[0]; f++) {
                 NVRMNVDAFramebuffer *fb = gFBs[f];
-                if (!fb || fb->fDisplay != handles[i]) continue;
+                if (!fb || fb->fStandby || fb->fDisplay != handles[i]) continue;
                 if (!dd->connected) {
                     if (!fb->fDpyLost) {
                         FBLOG("hot-plug: display 0x%x went away (fb %u)", handles[i], fb->fIndex);
@@ -2566,7 +2553,7 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
         gDpy[k].connected = false;
         for (unsigned f = 0; f < sizeof gFBs / sizeof gFBs[0]; f++) {
             NVRMNVDAFramebuffer *fb = gFBs[f];
-            if (!fb || fb->fDisplay != gDpy[k].handle || fb->fDpyLost) continue;
+            if (!fb || fb->fStandby || fb->fDisplay != gDpy[k].handle || fb->fDpyLost) continue;
             FBLOG("hot-plug: known display 0x%x omitted from NVKMS list and confirmed disconnected (fb %u)",
                   gDpy[k].handle, fb->fIndex);
             {
@@ -2584,15 +2571,13 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
             if (nnotify < sizeof notify / sizeof notify[0]) { fb->retain(); notify[nnotify++] = fb; }
         }
     }
+    if (added || nnotify || nrelight)
+        for (unsigned i = 0; i < sizeof gFBs / sizeof gFBs[0]; ++i)
+            if (gFBs[i] && !gFBs[i]->fDpyLost) gFBs[i]->publishDisplayAudioProperties();
     NVRMNVDAFramebuffer *standby = nullptr;
-    for (unsigned i = 0; i < sizeof gFBs / sizeof gFBs[0]; ++i) {
-        auto *fb = gFBs[i];
-        if (!fb) continue;
-        if (!fb->fDpyLost) {
-            if (added || nnotify || nrelight) fb->publishDisplayAudioProperties();
-        }
-        else if (fb->fStandby && i < (unsigned)gNDpy && gDpy[i].connected &&
-                 __atomic_load_n(&fb->fHotplugStarted, __ATOMIC_ACQUIRE)) {
+    if (gNDpyBoot > 0 && gNDpyBoot < gNDpy && (unsigned)gNDpyBoot < sizeof gFBs / sizeof gFBs[0]) {
+        auto *fb = gFBs[gNDpyBoot];
+        if (fb && fb->fStandbyStarted && fb->fStandby && gDpy[gNDpyBoot].connected) {
             standby = fb;
             standby->retain();
         }
@@ -2604,11 +2589,11 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
     gSurroundRecheck = false;
     IORecursiveLockUnlock(sl);
     IOFree(dd, sizeof *dd);
-    if (surroundChanged) surroundCheck();
     if (standby) {
         if (standby->activateStandby()) standby->notifyConnectionChanged(100);
         standby->release();
     }
+    if (surroundChanged) surroundCheck();
     for (unsigned f = 0; f < nnotify; f++) {
         notify[f]->notifyConnectionChanged(500);
         notify[f]->release();
@@ -2662,7 +2647,7 @@ bool NVRMNVDAFramebuffer::activateStandby()
 {
     NVRMDisplayGate gate;
     if (!gate.valid() || !fStandby || fSubmissionFaulted || OSAddAtomic(0, &fStopping) ||
-        fIndex >= (unsigned)gNDpy || !rmGpuReady()) return false;
+        fIndex >= (unsigned)gNDpy || gFBs[fIndex] != this || !rmGpuReady()) return false;
     const auto &sink = gDpy[fIndex];
     if (!sink.connected) return false;
     const NvU32 available = sink.headMask & ~gHeadsTaken;
@@ -2677,8 +2662,16 @@ bool NVRMNVDAFramebuffer::activateStandby()
     fOwnsHead = true;
     fDisplay = sink.handle;
     fConnector = sink.connector;
+    const NvKmsKapiDisplayMode standbyMode = fMode, standbyKmsMode = fKmsMode;
+    const bool standbyHaveKmsMode = fHaveKmsMode;
+    fMode = mode;
+    validateInitialDviMode();
+    mode = fMode;
     const IOReturn result = switchMode(kModeId, mode, mode.timings.hVisible, mode.timings.vVisible, 0);
     if (result != kIOReturnSuccess) {
+        fMode = standbyMode;
+        fKmsMode = standbyKmsMode;
+        fHaveKmsMode = standbyHaveKmsMode;
         // A rejected transaction hasn't bound the head. An accepted
         // transaction with a lost completion keeps its surfaces pinned.
         if (!fSubmissionFaulted) {
@@ -2691,11 +2684,13 @@ bool NVRMNVDAFramebuffer::activateStandby()
         return false;
     }
 
+    fSize = nvrmfb_scanout_bytes(fW, fH, fPitchAlign);
     fBootMode = fMode;
     fBootW = fW; fBootH = fH; fBootPitch = fPitch;
     fKmsMode = fMode; fHaveKmsMode = true;
     fBootInDT = false; fNDT = 0;
     fInternal = sink.internal;
+    fVrrSupported = sink.vrr && vrrAllowed();
     const NvU64 reserved = fAllocSize;
     computeScanoutCaps(fPitchAlign);
     fAllocSize = reserved;
@@ -2708,7 +2703,7 @@ bool NVRMNVDAFramebuffer::activateStandby()
     clock_interval_to_deadline(15000, kMillisecondScale, &fBlackLutDeadline);
     takeEdid(sink.edid, sink.edidSize);
     {
-        NVRMDisplayGate sinkGate(fDdcSinkLock);
+        NVRMDisplayGate ddc(fDdcSinkLock);
         fDpyLost = false;
     }
     fStandby = false;
@@ -2915,6 +2910,7 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
                                             const NVRMFrameTraceInfo *frameTrace)
 {
     if (!fKms || !fDev || !cfg || !rep || fHead >= 8 || fSubmissionFaulted || fHidden) return NV_FALSE;
+    if (fStandby && !fOwnsHead) return NV_FALSE;
     const bool surround = fSurActive || fSurBuilding;
     if (surround && cursorOnly) return NV_FALSE;
     auto &head = cfg->headRequestedConfig[fHead];
@@ -3275,11 +3271,16 @@ IOReturn NVRMNVDAFramebuffer::nvrmSetGamma(UInt32 channels, UInt32 count, UInt32
         return kIOReturnBadArgument;
     }
     NVRMDisplayGate gate; if (!gate.valid()) return kIOReturnNoMemory;
+    if (fStandby && nvrmLutIsBlack(channels, count, width, data)) {
+        FBLOG("gamma: all-black table ignored while framebuffer is in standby");
+        return kIOReturnSuccess;
+    }
     NVRMHeadGate primary(startLock(), primaryGate(), true);
     if (!primary.valid() || OSAddAtomic(0, &fStopping)) return kIOReturnNotReady;
     const bool black = nvrmLutIsBlack(channels, count, width, data);
-    if (black && (fStandby || (fBlackLutDeadline && mach_absolute_time() < fBlackLutDeadline))) {
-        FBLOG("fb%u: gamma: all-black table ignored while connecting (standby %u)", fIndex, (unsigned)fStandby);
+    if (black && fBlackLutDeadline &&
+        mach_absolute_time() < fBlackLutDeadline) {
+        FBLOG("gamma: all-black table ignored after a reconnect (previous LUT kept)");
         return kIOReturnSuccess;
     }
     if (!fGamma) {
@@ -3731,9 +3732,7 @@ void NVRMNVDAFramebuffer::vblFire(thread_call_param_t p0, thread_call_param_t)
     // A new mode set starts the tries over.
     me->fVblTicks++;
     if (me->fModeSetTicks == 0) me->fHwVblTries = 0;
-    // A published standby starts with head 0 as an unbound placeholder.
-    // Require its own committed mode before using another head's latch count.
-    if (!me->fStandby && me->fOwnsHead && me->fModeSet && !me->fDpyLost &&
+    if (me->fOwnsHead && me->fModeSet && !me->fDpyLost &&
         me->fHwVblWanted && !me->fHwVblCb && (sFlipLatched[me->fHead] > 0 || me->fModeSetTicks >= 60) &&
         (me->fHwVblTries == 0 || hwVblRetryDue(me->fHwVblTries, me->fVblTicks - me->fHwVblTickAtTry))) {
         me->fHwVblTries++; me->fHwVblTickAtTry = me->fVblTicks;
@@ -3841,7 +3840,6 @@ void NVRMNVDAFramebuffer::validateInitialDviMode()
 
 bool NVRMNVDAFramebuffer::applyMode()
 {
-    if (fStandby) return false;
     NVRMDisplayGate gate; if (!gate.valid()) return false;
     NVRMHeadGate primary(startLock(), primaryGate(), true);
     if (!primary.valid() || OSAddAtomic(0, &fStopping)) return false;
@@ -3976,6 +3974,7 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
     fFlipCacheLock = IOSimpleLockAlloc();
     if (!fFlipCacheLock) return false;
     fDdcSinkLock = IORecursiveLockAlloc();
+    if (!fDdcSinkLock) return false;
     struct NVRMDisplayPointers displayPtrs = {};
     displayPtrs.version = NVRM_DISPLAY_PTRS_ABI_VERSION;
     {
@@ -4152,14 +4151,11 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
     FBLOG("registerPowerDriver(2 states) done");
     FBLOG("started on %s", provider->getName());
     fbGuardCleared("the framebuffer has its scanout memory and a display mode");
-    if (fStandby || fHotplugBorn) {
-        __atomic_store_n(&fHotplugStarted, true, __ATOMIC_RELEASE);
-        if (fStandby) {
-            FBLOG("fb%u: published as an offline boot framebuffer", fIndex);
-            hotplugKick();
-        } else {
-            notifyConnectionChanged(100);
-        }
+    if (fStandby) {
+        IORecursiveLockLock(sl);
+        fStandbyStarted = true;
+        IORecursiveLockUnlock(sl);
+        hotplugKick();
     }
     return true;
 }
@@ -4338,7 +4334,6 @@ void NVRMNVDAFramebuffer::free()
 
 IOReturn NVRMNVDAFramebuffer::enableController()
 {
-    FBLOG("enableController");
     if (fDdcBrightness && !fDdcBrightnessGate) {
         if (IOWorkLoop *loop = getWorkLoop()) {
             IOCommandGate *gate = IOCommandGate::commandGate(this);
@@ -4351,8 +4346,9 @@ IOReturn NVRMNVDAFramebuffer::enableController()
             }
         }
     }
+    FBLOG("enableController");
+    if (fStandby) return kIOReturnSuccess;
     fEnableAbs = mach_absolute_time();
-    if (fDpyLost) return kIOReturnSuccess;
     const bool ok = applyMode();
     // IOFramebuffer marks the controller dead if this open fails. Keep it
     // available so WindowServer can retry the mode while fModeSet is false.
@@ -4378,11 +4374,7 @@ bool NVRMNVDAFramebuffer::configureControllerIdentity(IOService *provider)
 {
     int requested = getProperty("NVRMIndependentControllers") == kOSBooleanTrue ? 1 : 0;
     PE_parse_boot_argn("nvfbcontrollers", &requested, sizeof requested);
-    // A secondary framebuffer created after boot cannot join the controller
-    // that IOGraphics already opened. Give it a new controller from its first
-    // publication while keeping its original accelerator slot.
-    const bool independent = (fHotplugBorn && fIndex != 0) ||
-                             (!fStandby && fRotationEnabled && requested == 1);
+    const bool independent = fRotationEnabled && requested == 1;
     // Keep head zero's existing group for the optional NMIntelFB panel. Other
     // NVIDIA heads get their own group before IOFramebuffer caches a controller.
     const unsigned long long group = independent && fIndex != 0
@@ -4414,10 +4406,6 @@ void NVRMNVDAFramebuffer::configureRotation()
 bool NVRMNVDAFramebuffer::setProperty(const OSSymbol *key, OSObject *value)
 {
     const bool accepted = IOFramebuffer::setProperty(key, value);
-    if (accepted && fHotplugBorn && key &&
-        (key->isEqualTo("IOAccelIndex") || key->isEqualTo("IOAccelTypes"))) {
-        notifyConnectionChanged(100);
-    }
     if (accepted && fRotationEnabled && key && key->isEqualTo("IOFBTransform")) {
         OSNumber *number = OSDynamicCast(OSNumber, value);
         const UInt32 raw = number ? number->unsigned32BitValue() : 0;
@@ -4470,8 +4458,8 @@ void NVRMNVDAFramebuffer::publishCursorGeometry(const IODetailedTimingInformatio
 }
 IOReturn NVRMNVDAFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth)
 {
-    if (fStandby) return kIOReturnOffline;
     FBLOG("fb%u setDisplayMode 0x%x depth %d (current 0x%x)", fIndex, (unsigned)mode, (int)depth, (unsigned)fCurId);
+    if (fStandby) return kIOReturnOffline;
     if (depth < 0 || depth > maxDepth()) return kIOReturnUnsupportedMode;
     if (mode != fCurId && fConsoleCopied) finishBootConsole();
     if (surroundActive() || fHidden)
@@ -5598,7 +5586,8 @@ static inline void prezeroUpdateMax(SInt64 *slot, SInt64 val)
 
 bool NVRMNVDAFramebuffer::prezeroIsHotSizeLocked(NvU64 sz) const
 {
-    for (unsigned b = 0; b < kPrezeroMaxBuckets; b++) {
+    const unsigned maxBuckets = prezeroMaxBuckets();
+    for (unsigned b = 0; b < maxBuckets; b++) {
         if (fPrezeroBuckets[b].size == sz) return true;
     }
     return false;
@@ -5627,18 +5616,23 @@ NvU64 NVRMNVDAFramebuffer::prezeroPickNextLocked(bool *needEvictOut, bool record
     uint64_t hottestStamp = 0;
     NvU64 fitWant = 0;
     uint64_t fitStamp = 0;
-    for (unsigned b = 0; b < kPrezeroMaxBuckets; b++) {
+    const unsigned maxBuckets = prezeroMaxBuckets();
+    const unsigned perBucket = prezeroPerBucket();
+    const unsigned maxSlots = prezeroMaxSlots();
+    const NvU64 maxBlock = prezeroMaxBlock();
+    const NvU64 maxBytes = prezeroMaxBytes();
+    for (unsigned b = 0; b < maxBuckets; b++) {
         const NvU64 sz = fPrezeroBuckets[b].size;
-        if (!sz || sz > kPrezeroMaxBlock) continue;
+        if (!sz || sz > maxBlock) continue;
         unsigned have = 0;
         for (unsigned i = 0; i < fPrezeroCount; i++) if (fPrezeroSlots[i].size == sz) have++;
-        if (have >= kPrezeroPerBucket) continue;
+        if (have >= perBucket) continue;
         const uint64_t st = fPrezeroBuckets[b].stamp;
         if (!hottestWant || st > hottestStamp) {
             hottestWant = sz;
             hottestStamp = st;
         }
-        if (fPrezeroCount < kPrezeroMaxSlots && fPrezeroBytes + sz <= kPrezeroMaxBytes) {
+        if (fPrezeroCount < maxSlots && fPrezeroBytes + sz <= maxBytes) {
             if (!fitWant || st > fitStamp) {
                 fitWant = sz;
                 fitStamp = st;
@@ -5647,7 +5641,7 @@ NvU64 NVRMNVDAFramebuffer::prezeroPickNextLocked(bool *needEvictOut, bool record
     }
 
     if (!hottestWant) return 0;
-    if (fPrezeroCount < kPrezeroMaxSlots && fPrezeroBytes + hottestWant <= kPrezeroMaxBytes) {
+    if (fPrezeroCount < maxSlots && fPrezeroBytes + hottestWant <= maxBytes) {
         return hottestWant;
     }
 
@@ -5674,19 +5668,24 @@ bool NVRMNVDAFramebuffer::prezeroEvictOneLocked(NVPrezeroSlot *victimOut)
 
     NvU64 hottestWant = 0;
     uint64_t hottestStamp = 0;
-    for (unsigned b = 0; b < kPrezeroMaxBuckets; b++) {
+    const unsigned maxBuckets = prezeroMaxBuckets();
+    const unsigned perBucket = prezeroPerBucket();
+    const unsigned maxSlots = prezeroMaxSlots();
+    const NvU64 maxBlock = prezeroMaxBlock();
+    const NvU64 maxBytes = prezeroMaxBytes();
+    for (unsigned b = 0; b < maxBuckets; b++) {
         const NvU64 sz = fPrezeroBuckets[b].size;
-        if (!sz || sz > kPrezeroMaxBlock) continue;
+        if (!sz || sz > maxBlock) continue;
         unsigned have = 0;
         for (unsigned i = 0; i < fPrezeroCount; i++) if (fPrezeroSlots[i].size == sz) have++;
-        if (have >= kPrezeroPerBucket) continue;
+        if (have >= perBucket) continue;
         if (!hottestWant || fPrezeroBuckets[b].stamp > hottestStamp) {
             hottestWant = sz;
             hottestStamp = fPrezeroBuckets[b].stamp;
         }
     }
     if (!hottestWant) return false;
-    if (fPrezeroCount < kPrezeroMaxSlots && fPrezeroBytes + hottestWant <= kPrezeroMaxBytes) return false;
+    if (fPrezeroCount < maxSlots && fPrezeroBytes + hottestWant <= maxBytes) return false;
 
     for (unsigned i = 0; i < fPrezeroCount; i++) {
         if (!prezeroIsHotSizeLocked(fPrezeroSlots[i].size)) {
@@ -5727,7 +5726,7 @@ bool NVRMNVDAFramebuffer::prezeroDrain(bool suspendAndWait)
 bool NVRMNVDAFramebuffer::prezeroDrainUnderGate(NvU64 minBytes)
 {
     if (!fPrezeroLock) return true;
-    NVPrezeroSlot gone[kPrezeroMaxSlots];
+    NVPrezeroSlot gone[kPrezeroMaxSlotsCap];
     unsigned n = 0;
     NvU64 drainedBytes = 0;
     IOLockLock(fPrezeroLock);
@@ -5802,10 +5801,12 @@ void NVRMNVDAFramebuffer::prezeroFire(thread_call_param_t p0, thread_call_param_
         return;
     }
 
+    const unsigned maxSlots = me->prezeroMaxSlots();
+    const NvU64 maxBytes = me->prezeroMaxBytes();
     unsigned evictAttempts = 0;
     bool havePlan = true;
     bool blockedRecorded = needEvict;
-    for (unsigned step = 0; step < kPrezeroMaxSlots; step++) {
+    for (unsigned step = 0; step < maxSlots; step++) {
         for (;;) {
             if (!havePlan) {
                 needEvict = false;
@@ -5816,7 +5817,7 @@ void NVRMNVDAFramebuffer::prezeroFire(thread_call_param_t p0, thread_call_param_
             }
             havePlan = false;
             if (!needEvict) break;
-            if (evictAttempts >= kPrezeroMaxSlots) {
+            if (evictAttempts >= maxSlots) {
                 IOLockLock(me->fPrezeroLock);
                 want = me->prezeroPickNextLocked(nullptr, false);
                 IOLockUnlock(me->fPrezeroLock);
@@ -5905,7 +5906,7 @@ void NVRMNVDAFramebuffer::prezeroFire(thread_call_param_t p0, thread_call_param_
         bool stored = false;
         IOLockLock(me->fPrezeroLock);
         if (live && !me->fPrezeroSuspended && gVramPrezero && !OSAddAtomic(0, &me->fStopping)
-            && me->fPrezeroCount < kPrezeroMaxSlots && me->fPrezeroBytes + allocSize <= kPrezeroMaxBytes) {
+            && me->fPrezeroCount < maxSlots && me->fPrezeroBytes + allocSize <= maxBytes) {
             me->fPrezeroGateLock = gateLock;
             me->fPrezeroSlots[me->fPrezeroCount++] = {allocKms, allocDev, mem, kva, phys, allocSize};
             me->fPrezeroBytes += allocSize;
@@ -5945,7 +5946,11 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
 
     if (!gVramPrezero) {
         prezeroDrainUnderGate();
-    } else if (fBarLen >= kPrezeroMinBar1 && want <= kPrezeroMaxBlock && fPrezeroLock) {
+    } else if (fBarLen >= kPrezeroMinBar1 && want <= prezeroMaxBlock() && fPrezeroLock) {
+        const unsigned maxBuckets = prezeroMaxBuckets();
+        const unsigned perBucket = prezeroPerBucket();
+        const unsigned maxSlots = prezeroMaxSlots();
+        const NvU64 maxBytes = prezeroMaxBytes();
         NVPrezeroSlot hit = {};
         bool gotHit = false;
         bool needRefill = false;
@@ -5953,7 +5958,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
         if (!fPrezeroSuspended) {
             const uint64_t tick = ++fPrezeroTick;
             int bIdx = -1, emptyIdx = -1, oldestIdx = 0;
-            for (unsigned b = 0; b < kPrezeroMaxBuckets; b++) {
+            for (unsigned b = 0; b < maxBuckets; b++) {
                 if (fPrezeroBuckets[b].size == want) { bIdx = (int)b; break; }
                 if (!fPrezeroBuckets[b].size && emptyIdx < 0) emptyIdx = (int)b;
                 if (fPrezeroBuckets[b].stamp < fPrezeroBuckets[oldestIdx].stamp) oldestIdx = (int)b;
@@ -5976,8 +5981,8 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                     sameAfter++;
                 }
             }
-            if (!fPrezeroWorking && sameAfter < kPrezeroPerBucket) {
-                if (fPrezeroCount < kPrezeroMaxSlots && fPrezeroBytes + want <= kPrezeroMaxBytes) {
+            if (!fPrezeroWorking && sameAfter < perBucket) {
+                if (fPrezeroCount < maxSlots && fPrezeroBytes + want <= maxBytes) {
                     needRefill = true;
                 } else {
                     unsigned coldSlots = 0;
@@ -6891,10 +6896,10 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
                                    unsigned pitch, int *rcOut, bool pure, UInt64 cookie,
                                    UInt32 sid, UInt32 writer, UInt64 traceFlip, bool waitForLatch, int scanoutBpc, bool l10r)
 {
-    // presentFlipRequest holds the display gate through submission and result classification.
-    if (fStandby || fSubmissionFaulted) return false;
+    if (fSubmissionFaulted) return false;
     retain();
     NVRMCallReference callReference(this);
+    if (fStandby) return false;
     NVRMHeadGate primary(startLock(), primaryGate(), !pure);
     if (!primary.valid() || OSAddAtomic(0, &fStopping) || fSubmissionFaulted || fHidden || fHeadSlept) return false;
     if (mem) {
@@ -7121,7 +7126,7 @@ IODeviceMemory *NVRMNVDAFramebuffer::getApertureRange(IOPixelAperture aperture)
     NvU64 target = (fConsoleAperture && fConsPhys) ? fConsPhys : fPhys;
     if (!target) return NULL;
     const NvU64 owned = fConsoleAperture ? fConsSize : fMemBytes;
-    IOByteCount bytes = (IOByteCount)nvrmApertureBytes(fPitch, fH, owned);
+    IOByteCount bytes = (IOByteCount)(fStandby ? fMemBytes : nvrmApertureBytes(fPitch, fH, owned));
     if (!bytes) return NULL;
     IOService *nub = pciNub();
     if (nub) {

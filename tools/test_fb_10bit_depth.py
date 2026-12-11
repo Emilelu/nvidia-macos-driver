@@ -45,9 +45,9 @@ static const IODisplayModeID kModeId = 1;
 static void nvu_zero(void *p, size_t n) { memset(p, 0, n); }
 struct FB {
     unsigned fIndex = 0, fBootW = 2560, fBootH = 1440, fBootPitch = 10240, fW = 2560, fH = 1440, fPitch = 10240, fPitchAlign = 256;
-    bool fStandby = false;
     bool fSdrRgbLimited = false;
     bool fTenBitEnabled = true, fDviModeValidation = false, fHdrFrameReady = true, fHdrModeDeferred = false, fModeSet = true, fConsoleCopied = false, fHidden = false;
+    bool fStandby = false;
     IODisplayModeID fCurId = 7; IOIndex fModeDepth = 0; NvKmsKapiDisplayMode fBootMode; IODetailedTimingInformationV2 fCurDT = {}, fDT[1] = {};
     int switches = 0; bool refuse = false;
     bool surroundActive() const { return false; } bool inSurroundMode(int) const { return false; } bool applyMode() { return true; }
@@ -67,6 +67,7 @@ METHODS
 int main()
 {
     IOPixelInformation p; IODisplayModeID m; IOIndex d;
+    { FB f; f.fStandby = true; assert(f.setDisplayMode(7, 1) == kIOReturnOffline && !f.switches); }
     { FB f; f.fDT[0] = {0, 0, 2560, 1440, 1, 0, 0, 7};
       assert(!f.getPixelInformation(7, 0, 0, &p) && p.bitsPerComponent == 8 && !strcmp(p.pixelFormat, IO32BitDirectPixels) && p.componentMasks[0] == 0xff0000);
       assert(!f.getPixelInformation(7, 1, 0, &p) && p.bitsPerComponent == 10 && p.bitsPerPixel == 32 && !strcmp(p.pixelFormat, kIO30BitDirectPixels));

@@ -11,7 +11,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from compression import zstd
+try:
+    from compression import zstd
+except ModuleNotFoundError:
+    print("SKIP: needs Python 3.14 compression.zstd")
+    sys.exit(2)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 fails = 0

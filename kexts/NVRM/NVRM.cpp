@@ -75,11 +75,10 @@ __private_extern__ int _kext_apple_cc = __APPLE_CC__;
 
 #include "nvrm-console.inc"
 
-// This measures the whole RM query, including contention. Give other RM clients time to
-// run after a slow query. Keep the hard cutoff at the 3 s shutdown RM drain budget.
 static const uint64_t kUtilSlowNs = 500ull * 1000 * 1000;
 static const uint64_t kUtilStopNs = 3ull * 1000 * 1000 * 1000;
 static const unsigned kUtilRetrySeconds = 30;
+static const unsigned kUtilSlowLimit = 5;
 
 extern "C" { NvBool nvkms_xnu_load(void); }
 static class NVRM *gNVRMService;
@@ -201,6 +200,7 @@ private:
     bool gpuSuspend(bool runtime = false);
     bool gpuResume(bool runtime = false);
     S3PanelState fS3PanelState;
+    bool nvrmS3FixRequested() const;
     bool nvrmS3FixEnabled() const;
     IOACPIPlatformDevice *findPanelMuxDevice(IOACPIPlatformDevice **outGpuAcpi);
     void clearS3PanelState();
@@ -237,7 +237,8 @@ private:
     IOLock      *fUtilizationLock = nullptr;
     void        *fUtilizationState = nullptr;
     volatile SInt32 fUtilizationStopping = 0;
-    uint64_t     fUtilizationRetryAfter = 0;  // absolute ticks, protected by fUtilizationLock
+    uint64_t     fUtilizationRetryAfter = 0;
+    unsigned     fUtilizationSlowRun = 0;
     uint32_t     fPassDone = 0;
     IOWorkLoop  *fWorkLoop = NULL;
     IOFilterInterruptEventSource *fIntSrc = NULL;
@@ -2266,7 +2267,6 @@ void NVRM::restoreShutdownBars()
 
 void NVRM::systemWillShutdown(IOOptionBits specifier)
 {
-    // Close sampling admission without waiting for an in-flight RM query.
     OSCompareAndSwap(0, 1, &fUtilizationStopping);
     if (fConsole) fConsole->finish();
     if (fRtd3Lock) {
@@ -2422,16 +2422,21 @@ static bool s3HasMuxMethods(IOACPIPlatformDevice *dev)
            dev->validateObject("MXDS") == kIOReturnSuccess;
 }
 
-bool NVRM::nvrmS3FixEnabled() const
+bool NVRM::nvrmS3FixRequested() const
 {
     UInt32 enabled = 0;
     const bool hasArg = (PE_parse_boot_argn("nvrms3fix", &enabled, sizeof enabled) && enabled == 1) ||
                         (PE_parse_boot_argn("nvrmloqs3", &enabled, sizeof enabled) && enabled == 1);
-    if (!hasArg || !fPCI || fPCI->configRead16(0x00) != 0x10de)
+    if (!hasArg || !fPCI)
         return false;
 
     auto root = getPMRootDomain();
     return root && root->getProperty("IOPMDeepIdleSupported") == kOSBooleanFalse;
+}
+
+bool NVRM::nvrmS3FixEnabled() const
+{
+    return nvrmS3FixRequested() && fPCI->configRead16(0x00) == 0x10de;
 }
 
 IOACPIPlatformDevice *NVRM::findPanelMuxDevice(IOACPIPlatformDevice **outGpuAcpi)
@@ -2657,7 +2662,7 @@ bool NVRM::gpuResume(bool runtime)
     LOG("wake #%u: resuming the GPU", fPmCycles);
     nv_xnu_pm_take();
     bool ok = pciRestoreAfterWake() && gpuAnswers();
-    const bool s3Wake = !runtime && nvrmS3FixEnabled();
+    const bool s3Wake = !runtime && nvrmS3FixRequested();
     if (!ok && s3Wake) {
         for (unsigned attempt = 1; attempt <= 10 && !ok; attempt++) {
             IOSleep(50);
@@ -3022,11 +3027,14 @@ IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, voi
             ok = nvrm_query_utilization(fNv.gpu_id, &fUtilizationState, sample);
             uint64_t elapsedNs = 0;
             absolutetime_to_nanoseconds(mach_absolute_time() - start, &elapsedNs);
-            if (elapsedNs >= kUtilStopNs) {
+            const bool slow = elapsedNs > kUtilSlowNs;
+            if (slow) fUtilizationSlowRun++;
+            else fUtilizationSlowRun = 0;
+            if (elapsedNs >= kUtilStopNs || fUtilizationSlowRun >= kUtilSlowLimit) {
                 OSCompareAndSwap(0, 1, &fUtilizationStopping);
-                LOG("utilization: RM query took %llu ms (valid sample %d); stopping sampling for this boot",
-                    (unsigned long long)(elapsedNs / 1000000), ok);
-            } else if (elapsedNs > kUtilSlowNs) {
+                LOG("utilization: RM query took %llu ms (valid sample %d, %u slow in a row); stopping sampling for this boot",
+                    (unsigned long long)(elapsedNs / 1000000), ok, fUtilizationSlowRun);
+            } else if (slow) {
                 clock_interval_to_deadline(kUtilRetrySeconds, kSecondScale, &fUtilizationRetryAfter);
                 LOG("utilization: RM query took %llu ms (valid sample %d); retrying in %u s",
                     (unsigned long long)(elapsedNs / 1000000), ok, kUtilRetrySeconds);
@@ -3122,7 +3130,11 @@ IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, voi
     // Optional kernel-to-kernel query. No user client selector or shared ABI change.
     if (fn && fn->isEqualTo("nvReadLinkBpc")) {
         if (!p1 || !p2 || !p3 || !p4) return kIOReturnBadArgument;
-        unsigned int bpc = nvrm_kapi_link_bpc(p1, *(unsigned int *)p2, *(unsigned int *)p3);
+        int counted = 0;
+        if (!nv_xnu_pm_try_enter(&counted)) return kIOReturnNotReady;
+        const bool ready = !isInactive() && OSAddAtomic(0, &fGpuPm) == kGpuPmRunning;
+        unsigned int bpc = ready ? nvrm_kapi_link_bpc(p1, *(unsigned int *)p2, *(unsigned int *)p3) : 0;
+        nv_xnu_pm_exit(counted);
         *(unsigned int *)p4 = bpc;
         return bpc ? kIOReturnSuccess : kIOReturnNotReady;
     }

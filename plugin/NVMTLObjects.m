@@ -68,16 +68,36 @@ static os_log_t nvmtl_p010_upload_log(void) {
     return log;
 }
 
+static BOOL g_process_is_windowserver;
+__attribute__((constructor)) static void nvmtl_process_identity_init(void) {
+    const char *process = getprogname();
+    g_process_is_windowserver = process && !strcmp(process, "WindowServer");
+}
+typedef struct {
+    _Atomic uint64_t next_poll_ns;
+    _Atomic int enabled;
+} nvmtl_debug_log_gate;
+static BOOL nvmtl_debug_log_enabled(nvmtl_debug_log_gate *gate, os_log_t (*logFor)(void)) {
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW_APPROX);
+    if (now >= atomic_load_explicit(&gate->next_poll_ns, memory_order_relaxed)) {
+        atomic_store_explicit(&gate->enabled, os_log_type_enabled(logFor(), OS_LOG_TYPE_DEBUG), memory_order_relaxed);
+        atomic_store_explicit(&gate->next_poll_ns, now + UINT64_C(250000000), memory_order_relaxed);
+    }
+    return atomic_load_explicit(&gate->enabled, memory_order_relaxed) != 0;
+}
+static BOOL nvmtl_p010_debug_log_enabled(void) {
+    static nvmtl_debug_log_gate gate;
+    return nvmtl_debug_log_enabled(&gate, nvmtl_p010_upload_log);
+}
 static void nvmtl_frame_p010_upload(NVMTLTexture *texture, uint32_t seed,
                                     nvmtl_surface_upload_plane plane, const char *route,
                                     const uint32_t generations[2],
                                     const char *stage) {
-    const char *process = getprogname();
-    if (!process || strcmp(process, "WindowServer")) return;
+    if (!g_process_is_windowserver) return;
     const BOOL frameTraceOn = nvmtl_frame_trace_on();
-    os_log_t uploadLog = nvmtl_p010_upload_log();
-    const BOOL debugLogOn = os_log_type_enabled(uploadLog, OS_LOG_TYPE_DEBUG);
+    const BOOL debugLogOn = nvmtl_p010_debug_log_enabled();
     if (!frameTraceOn && !debugLogOn) return;
+    os_log_t uploadLog = nvmtl_p010_upload_log();
     if (!nvmtl_p010_windowserver_texture(texture)) return;
     const uint32_t yGeneration = generations ? generations[0] : nvmtl_vram_gen(texture->_surf, 0);
     const uint32_t uvGeneration = generations ? generations[1] : nvmtl_vram_gen(texture->_surf, 1);
@@ -99,15 +119,13 @@ static void nvmtl_frame_p010_upload(NVMTLTexture *texture, uint32_t seed,
 // These paths resolve a current backing without queuing a fresh P010 upload.
 static void nvmtl_frame_p010_cache_use(NVMTLTexture *texture, uint32_t seed, BOOL pair,
                                        const char *route, const char *stage) {
-    const char *process = getprogname();
-    if (!process || strcmp(process, "WindowServer")) return;
+    if (!g_process_is_windowserver || !nvmtl_p010_debug_log_enabled() || !nvmtl_p010_windowserver_texture(texture)) return;
     os_log_t log = nvmtl_p010_upload_log();
-    if (!os_log_type_enabled(log, OS_LOG_TYPE_DEBUG) || !nvmtl_p010_windowserver_texture(texture)) return;
     const nvmtl_surface_upload_plane plane = pair ? NVMTL_SURFACE_UPLOAD_PAIR :
         (texture->_plane == 0 ? NVMTL_SURFACE_UPLOAD_Y : NVMTL_SURFACE_UPLOAD_UV);
     os_log_with_type(log, OS_LOG_TYPE_DEBUG,
         "NMFRAME event=p010_upload t=%{public}llu pid=%{public}d proc=%{public}s session=%{public}llu sid=%{public}u seed=%{public}u plane=%{public}s route=%{public}s stage=%{public}s",
-        (unsigned long long)mach_absolute_time(), getpid(), process,
+        (unsigned long long)mach_absolute_time(), getpid(), nvmtl_frame_process(),
         (unsigned long long)nvmtl_frame_session(), (unsigned)IOSurfaceGetID(texture->_surf), seed,
         nvmtl_surface_upload_plane_name(plane), route, stage);
 }
@@ -504,10 +522,11 @@ static os_log_t g_compositor_wait_log;
 __attribute__((constructor)) static void nvmtl_compositor_wait_log_init(void) {
     g_compositor_wait_log = os_log_create("org.nullmoth.nvmtl", "compositor-wait");
 }
+static os_log_t nvmtl_compositor_wait_log(void) { return g_compositor_wait_log; }
 int nvmtl_compositor_wait_trace_enabled(void) {
-    const char *process = getprogname();
-    return process && !strcmp(process, "WindowServer") && g_compositor_wait_log &&
-        os_log_type_enabled(g_compositor_wait_log, OS_LOG_TYPE_DEBUG);
+    static nvmtl_debug_log_gate gate;
+    return g_process_is_windowserver && g_compositor_wait_log &&
+        nvmtl_debug_log_enabled(&gate, nvmtl_compositor_wait_log);
 }
 static uint64_t nvmtl_compositor_wait_tid(void) {
     uint64_t tid = 0;
@@ -2127,6 +2146,7 @@ typedef enum {
 static nvmtl_p010_upload_result nvmtl_upload_p010_binding(NVMTLCommandBuffer *cb, NVMTLTexture *t);
 static BOOL nvmtl_upload_biplanar_pair(NVMTLCommandBuffer *cb, NVMTLTexture *t);
 static bool nvmtl_surfin_import(void);
+static BOOL nvmtl_p010_async_enabled(void);
 static pthread_once_t g_surfin_batch_once = PTHREAD_ONCE_INIT;
 static int g_surfin_batch_enabled;
 static void nvmtl_surfin_batch_init(void) {
@@ -2162,11 +2182,11 @@ static void nvmtl_surface_in_for_cb(__unsafe_unretained NVMTLCommandBuffer *cb, 
     if (cb && t->_usage == MTLTextureUsageShaderRead) {
         nvmtl_p010_upload_result upload = nvmtl_upload_p010_binding(cb, t);
         if (upload != NVMTL_P010_UPLOAD_FALLBACK) return;
-        // Keep GeekAudio's traced paired uploader as the safe legacy fallback.
+        // Keep the traced paired uploader as the safe legacy fallback.
         if (r->_biplanarCompanion && nvmtl_upload_biplanar_pair(cb, r)) return;
     }
     if (cb && nvmtl_surfin_batch_on() && nvmtl_surfin_import() && !r->_surfaceLinear.img
-        && !nvmtl_p010_windowserver_texture(r) && r->_i.bw <= 1 && r->_i.bh <= 1 && r->_i.samples <= 1 && [r nvmtlSurfaceCopyable]) {
+        && !(nvmtl_p010_async_enabled() && nvmtl_p010_windowserver_texture(r)) && r->_i.bw <= 1 && r->_i.bh <= 1 && r->_i.samples <= 1 && [r nvmtlSurfaceCopyable]) {
         const uint32_t now = IOSurfaceGetSeed(r->_surf);
         const uint32_t vgen = r->_vramOn ? 0 : nvmtl_vram_gen(r->_surf, r->_plane);
         if (__atomic_load_n(&r->_surfSynced, __ATOMIC_ACQUIRE)
@@ -3386,8 +3406,16 @@ static BOOL nvmtl_p010_current(NVMTLTexture *t, uint32_t seed, uint32_t generati
 }
 static BOOL nvmtl_p010_pool_marker_matches(IOSurfaceRef surface, uint32_t seed) {
     if (!surface) return NO;
+    static _Atomic uint32_t unmarked, skipped;
+    if (atomic_load_explicit(&unmarked, memory_order_relaxed) >= 64u &&
+        (atomic_fetch_add_explicit(&skipped, 1u, memory_order_relaxed) & 7u)) return NO;
     CFTypeRef value = IOSurfaceCopyValue(surface, CFSTR("org.nvmtl.p010.pool-frame.v1"));
-    if (!value) return NO;
+    if (!value) {
+        if (atomic_load_explicit(&unmarked, memory_order_relaxed) < 64u)
+            atomic_fetch_add_explicit(&unmarked, 1u, memory_order_relaxed);
+        return NO;
+    }
+    atomic_store_explicit(&unmarked, 0u, memory_order_relaxed);
     BOOL matches = NO;
     if (CFGetTypeID(value) == CFNumberGetTypeID()) {
         int64_t marker = 0;
@@ -3494,9 +3522,9 @@ static nvmtl_p010_upload_result nvmtl_p010_upload_locked(NVMTLCommandBuffer *cb,
     const uintptr_t allocation = (uintptr_t)IOSurfaceGetBaseAddress(t->_surf);
     const size_t allocationBytes = IOSurfaceGetAllocSize(t->_surf);
     const size_t importAlign = nvmtl_vk_host_import_align();
-    if (nvmtl_p010_pool_marker_matches(t->_surf, seed) && allocation &&
-        allocationBytes <= nvmtl_p010_mapping_import_cap() && importAlign && !(importAlign & (importAlign - 1)) &&
-        !(allocation & (importAlign - 1))) {
+    if (allocation && allocationBytes <= nvmtl_p010_mapping_import_cap() && importAlign &&
+        !(importAlign & (importAlign - 1)) && !(allocation & (importAlign - 1)) &&
+        nvmtl_p010_pool_marker_matches(t->_surf, seed)) {
         // IOSurface allocation sizes can end in a partial import page. Import
         // only the aligned prefix; every requested source span must fit in it.
         const size_t importBytes = allocationBytes & ~(importAlign - 1);
@@ -3584,7 +3612,18 @@ static void nvmtl_p010_trace_binding(NVMTLCommandBuffer *cb, NVMTLTexture *textu
     nvmtl_compositor_wait_trace_p010_bind(nvmtl_global_trace_id(cb),
                                          (uint32_t)IOSurfaceGetID(texture->_surf), seed);
 }
+static BOOL nvmtl_p010_async_enabled(void) {
+    static _Atomic int state;
+    int current = atomic_load_explicit(&state, memory_order_acquire);
+    if (!current) {
+        const char *setting = getenv("NVMTL_P010_ASYNC");
+        current = setting && !strcmp(setting, "1") ? 2 : 1;
+        atomic_store_explicit(&state, current, memory_order_release);
+    }
+    return current == 2;
+}
 static nvmtl_p010_upload_result nvmtl_upload_p010_binding(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
+    if (!nvmtl_p010_async_enabled()) return NVMTL_P010_UPLOAD_FALLBACK;
     NVMTLTexture *root = nvmtl_p010_binding_root(t);
     if (!cb || !root || !root->_q || !nvmtl_surfin_import()) return NVMTL_P010_UPLOAD_FALLBACK;
     NVMTLTexture *companion = root->_biplanarCompanion;
@@ -6149,19 +6188,27 @@ static BOOL nvmtl_ds_select(NVMTLTexture *texture, NSUInteger level, NSUInteger 
             !(depthAspect & VK_IMAGE_ASPECT_DEPTH_BIT) || depthViewFormat != depthSelection.image->fmt)
             return [self nvmtlPassRefusal:@"depth attachment: pixel format or aspect does not match its backing image; pass refused"];
     }
+    BOOL stencilDropped = NO;
+    const char *stencilDropReason = NULL;
     if (sa.texture) {
         stencilTexture = (NVMTLTexture *)sa.texture;
         const char *why = NULL;
-        if (!nvmtl_ds_select(stencilTexture, sa.level, sa.slice, sa.depthPlane, NL, &stencilSelection, &why))
-            return [self nvmtlPassRefusal:[NSString stringWithFormat:@"stencil attachment: %s; pass refused", why ?: "invalid subresource"]];
-        if (nvmtl_depthfmt_public(stencilTexture.pixelFormat, &stencilViewFormat, &stencilAspect) ||
-            !(stencilAspect & VK_IMAGE_ASPECT_STENCIL_BIT) || stencilViewFormat != stencilSelection.image->fmt)
-            return [self nvmtlPassRefusal:@"stencil attachment: pixel format or aspect does not match its backing image; pass refused"];
+        if (!nvmtl_ds_select(stencilTexture, sa.level, sa.slice, sa.depthPlane, NL, &stencilSelection, &why)) {
+            if (!da.texture)
+                return [self nvmtlPassRefusal:[NSString stringWithFormat:@"stencil attachment: %s; pass refused", why ?: "invalid subresource"]];
+            stencilDropped = YES; stencilDropReason = why ?: "invalid subresource";
+        } else if (nvmtl_depthfmt_public(stencilTexture.pixelFormat, &stencilViewFormat, &stencilAspect) ||
+                   !(stencilAspect & VK_IMAGE_ASPECT_STENCIL_BIT) || stencilViewFormat != stencilSelection.image->fmt) {
+            if (!da.texture)
+                return [self nvmtlPassRefusal:@"stencil attachment: pixel format or aspect does not match its backing image; pass refused"];
+            stencilDropped = YES; stencilDropReason = "pixel format or aspect does not match its backing image";
+        }
     }
     // Metal 4 can expose independent depth/stencil attachments, and this device may advertise Metal 4.
     // NVK's render-pass model has one depth/stencil reference; paired Metal attachments therefore must select
-    // the same combined image subresource so both aspects can use one Vulkan image view.
-    if (da.texture && sa.texture) {
+    // the same combined image subresource so both aspects can use one Vulkan image view. A pair that cannot is
+    // rendered with the depth attachment alone, as before, instead of refusing the pass.
+    if (da.texture && sa.texture && !stencilDropped) {
         const BOOL combinedBacking = depthSelection.image && stencilSelection.image &&
             depthSelection.image == stencilSelection.image && depthSelection.image->img &&
             depthSelection.image->img == stencilSelection.image->img &&
@@ -6170,9 +6217,18 @@ static BOOL nvmtl_ds_select(NVMTLTexture *texture, NSUInteger level, NSUInteger 
         const BOOL sameSubresource = depthSelection.level == stencilSelection.level &&
             depthSelection.slice == stencilSelection.slice && depthSelection.layers == stencilSelection.layers &&
             depthSelection.samples == stencilSelection.samples;
-        if (!combinedBacking || !sameSubresource)
-            return [self nvmtlPassRefusal:@"depth/stencil attachments: independent backing images or subresources are not representable by NVK's shared depth/stencil view; pass refused"];
+        if (!combinedBacking || !sameSubresource) {
+            stencilDropped = YES;
+            stencilDropReason = "independent backing images or subresources are not representable by NVK's shared depth/stencil view";
+        }
     }
+    if (stencilDropped) {
+        static _Atomic unsigned said;
+        if (atomic_fetch_add_explicit(&said, 1u, memory_order_relaxed) < 4)
+            nvlog("encoder: apps2 separate depth and stencil attachments (%s) - the stencil texture is NOT attached (one depth/stencil attachment)", stencilDropReason);
+        stencilTexture = nil;
+    }
+    id<MTLTexture> stencilAttachment = stencilDropped ? nil : sa.texture;
     if (dtx) {
         NVMTLTexture *dt = da.texture ? depthTexture : stencilTexture;
         if (nvmtl_frame_trace_on()) _frameDepth = dt;
@@ -6187,11 +6243,11 @@ static BOOL nvmtl_ds_select(NVMTLTexture *texture, NSUInteger level, NSUInteger 
             stencilAction == MTLStoreActionStoreAndMultisampleResolve;
         if (da.texture && depthResolveAction && !da.resolveTexture)
             return [self nvmtlPassRefusal:@"depth resolve: multisample resolve store action has no resolve texture; pass refused"];
-        if (sa.texture && stencilResolveAction && !sa.resolveTexture)
+        if (stencilAttachment && stencilResolveAction && !sa.resolveTexture)
             return [self nvmtlPassRefusal:@"stencil resolve: multisample resolve store action has no resolve texture; pass refused"];
         const BOOL dr = da.texture && da.resolveTexture &&
             (depthResolveAction || depthAction == MTLStoreActionUnknown);
-        const BOOL sr = sa.texture && sa.resolveTexture &&
+        const BOOL sr = stencilAttachment && sa.resolveTexture &&
             (stencilResolveAction || stencilAction == MTLStoreActionUnknown);
         if ((dr || sr) && source.samples <= 1)
             return [self nvmtlPassRefusal:@"depth/stencil resolve: source attachment is not multisampled; pass refused"];
@@ -6250,12 +6306,12 @@ static BOOL nvmtl_ds_select(NVMTLTexture *texture, NSUInteger level, NSUInteger 
         _pass.ds_level = source.level;
         _pass.ds_layer = source.slice;
         [cb->_resources addObject:dt];
-        if (sa.texture && stencilTexture != dt) [cb->_resources addObject:stencilTexture];
+        if (stencilAttachment && stencilTexture != dt) [cb->_resources addObject:stencilTexture];
         if (dw < w) w = dw;
         if (dh < h) h = dh;
         any = YES;
         if (da.texture && nvmtl_load_keeps(da.loadAction)) load |= NVMTL_LOAD_DEPTH;
-        if (sa.texture && nvmtl_load_keeps(sa.loadAction)) load |= NVMTL_LOAD_STENCIL;
+        if (stencilAttachment && nvmtl_load_keeps(sa.loadAction)) load |= NVMTL_LOAD_STENCIL;
     }
     _pass.clear_depth = (float)da.clearDepth; _pass.clear_stencil = sa.clearStencil;
     if (!any) {

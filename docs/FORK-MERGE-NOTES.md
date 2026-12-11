@@ -1,5 +1,63 @@
 # Retained fork changes for upstream merges
 
+## Upstream main 46503192 sync, 2026-12-12
+
+This sync starts from the GeekAudio 3.4.1 Revision 4 maintenance
+baseline `ac607ee1ff4228a4c0d36a9ce497045e1a57146d` and merges
+[HighDelay main `465031925ff89d39ca570336eb66a81e4269dcdf`](https://github.com/HighDelay/nvidia-macos-driver-nvk/commit/465031925ff89d39ca570336eb66a81e4269dcdf).
+The common upstream ancestor is `c14b4fed`, and the merged upstream range
+contains 94 commits. Complete upstream implementations replace the matching
+GeekAudio patch. Fork-specific defaults, compatibility policy and package
+integration remain where the upstream implementation does not preserve their
+behavior.
+
+### Upstream owns the implementation
+
+| Capability | Implementation used after this merge |
+| --- | --- |
+| DisplayPort AUX DDC and DDC sink-state locking | Upstream NVRM and NVRMFB transport, state coordination and opt-in `nvrmfbddc=1` path. |
+| First hotplug and retained framebuffer activation | Upstream reserved-framebuffer activation, merged hotplug notification handling and opt-in standby behavior. |
+| WindowServer surface presentation | Upstream writer-group ABI, batched surface discovery, delayed publication and stale-hold expiry. |
+| IOSurface VRAM import reuse | Upstream VRAM import sharing keyed by `IOSurfaceID`, with bounded per-surface host imports. |
+| P010 and HEVC Main10 decode | Upstream asynchronous WindowServer upload, pooled-marker lookup, P010 surface binding, HEVC Main10 output and single-Ampere QuickTime NVDEC path. |
+| Metal shared events | Upstream native cross-GPU shared event and software-event fallback. |
+| Depth/stencil attachment mismatch | Upstream independent-attachment fallback instead of refusing a Metal pass. |
+| Photoshop compute storage | Upstream storage-buffer rebase and 16-byte alignment fix. |
+| GPU utilization recovery | Upstream five consecutive slow-query stop, 30-second cooldown and retry path. |
+| GSP timeout classification | Upstream default error classification. |
+| S3 eDP wake | Upstream opt-in PCIe recovery and saved internal-panel route restoration. |
+| Zink translator and presentation | Upstream storage rebasing guards, presentation probes, VRAM-copy staging and build-cache identity. |
+| NMXAudio display audio | Upstream optional NMXAudio 1.0.2 payload, display audio endpoints, stereo volume/balance controls and localized names. |
+| CUDA System Information | Upstream Graphics/Displays layout without injected PCI placeholder data. |
+| Installer language framework | Upstream `en`, `zh` and `vi` message framework, `--lang` selection and integrity coverage. |
+| HEVC bit-reader concurrency | Upstream per-SPS, per-PPS and per-slice parser state. |
+
+### Upstream supplies part of the implementation
+
+| GeekAudio patch | Merge decision |
+| --- | --- |
+| Default buffered GPU display copy | Adopt the upstream implementation with its upstream default disabled. GeekAudio enables it only for the NVIDIA RTX 3080 PCI ID `10de:2206`, with explicit build overrides still available. |
+| External display brightness | Adopt upstream DDC transport and its 140 ms ordinary reply path. Retain the GeekAudio 40 ms fast read for a confirmed connected sink and the generation guard that invalidates stale replies after a monitor change. |
+| Shared host-page leases | Upstream restores the lease table used by `NVMTL_HOST_PAGES_SHARE=1`, while its IOSurface callers remain unwired. Keep the per-texture bounded host cache active and retain the lease test as an upstream coverage gap. |
+| NMXAudio installation policy | Adopt upstream NMXAudio code and payload. Retain GeekAudio's opt-in marker so updates replace only a driver-managed audio component and leave an independent installation untouched. |
+| Installer localization | Adopt the upstream language framework and safety fixes. Retain GeekAudio firmware acquisition, offline `.run` reuse, WhateverXe conflict warning, audio management and optional component packaging. |
+| Sandboxed video allow list | Adopt upstream packaging and retain `QQLive` beside the upstream `Stremio` default. |
+
+### GeekAudio behavior retained without an upstream equivalent
+
+- The RTX 3080-only buffered GPU-copy default remains.
+- The fast external-brightness path and sink-generation protection remain.
+- The optional `Display-Brightness-Sync` user agent remains in the package.
+- The default sandboxed decoder list continues to include Tencent Video (`QQLive`).
+- Firmware reuse, offline package discovery and the pinned upstream
+  `NVIDIA-Linux-x86_64-620.70.06.run` extraction policy remain.
+- The explicit WhateverXe and NVWebKitFixup boot-profile warning remains.
+- Driver-managed NMXAudio ownership and rollback markers remain.
+
+The merge keeps upstream `plugin/nvmtl_import_cache.h` and its table tests.
+The adopted `nvmtl_vk.c` includes the header, while the IOSurface caller gap
+for the opt-in lease path is documented above.
+
 ## GeekAudio 3.4.1 Revision 4, 2026-12-11
 
 Port the [S3 eDP wake fix by xnpty](https://github.com/xnpty/S3-eDP-Wake-Fix/commit/55348bbeaddba50045cdd44acd5e268aa320863c)

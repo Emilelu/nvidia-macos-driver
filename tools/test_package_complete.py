@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Run the real checksum guards against complete, unlisted and escaped payloads."""
 from pathlib import Path
+
+from install_lang_harness import prelude
 import subprocess
 import sys
 import tempfile
@@ -104,8 +106,10 @@ class InstallerCoverage(unittest.TestCase):
         source = (ROOT / 'package/install.sh').read_text()
         start = source.index('# --strict: without it')
         end = source.index('for target in 15 26; do', start)
-        block = source[start:end]
-        script = 'die() { echo "DIE $*"; exit 1; }; HERE=$1\n' + block + '\necho VERIFIED\n'
+        codec_start = source.index('# The video codecs', end)
+        codec_end = source.index('# kmutil builds', codec_start)
+        block = source[start:end] + '\n' + source[codec_start:codec_end]
+        script = prelude() + 'die() { echo "DIE $*"; exit 1; }; HERE=$1\n' + block + '\necho VERIFIED\n'
         return subprocess.run(['/bin/bash', '-c', script, 'integrity-test', str(root)],
                               capture_output=True, text=True)
 

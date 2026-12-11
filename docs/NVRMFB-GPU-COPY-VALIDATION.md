@@ -15,8 +15,8 @@ bash build/fb_build.sh kexts out/nvrmfb-gpu-copy
 ```
 
 The release-input builder forwards an optional `NM_FB_DEFS` value to that
-same build. Set `STEPS=fb` to rebuild only this component in an otherwise
-configured release environment:
+same build as `FB_DEFS` and records it in `BUILD.txt`. Set `STEPS=fb` to rebuild
+only this component in an otherwise configured release environment:
 
 ```sh
 NM_FB_DEFS=-DNVRM_COPY_GPU_DEFAULT=1 \

@@ -2,7 +2,9 @@
 
 NVEncVT's pooled Main10 IOSurfaces can be imported into the Metal upload path
 without a CPU copy while the verified frame marker and surface-use lease are
-valid. Vulkan host imports are cached per Metal process and remain bounded.
+valid. With the asynchronous upload switch below, the same path can also stage
+an unmarked frame on a background worker. Vulkan host imports are cached per
+Metal process and remain bounded.
 
 The default policy stays at 128 MiB, 8 cached mappings and 500 ms idle expiry.
 That default fits about five 3840×2160 P010 surfaces (about 23.73 MiB each),
@@ -19,12 +21,27 @@ with the same 1 second idle expiry and fence lifetime as `pool-ring`.
 Compare both profiles with the same driver build and measure the peak imported
 bytes together with CPU and presentation timing.
 
+## Asynchronous upload switch
+
+WindowServer binds the Y and CbCr planes of a decoded P010 frame through an
+asynchronous upload path: the pooled mapping above, or a staged copy of the
+locked rows when the frame carries no verified marker, retired on a background
+worker. It is off by default. The default keeps the synchronous paired upload
+and the batched surface-in path, so a WindowServer without the setting never
+creates the asynchronous upload queue.
+
+Set `NVMTL_P010_ASYNC=1` to enable it for a controlled test. Any other value,
+or no value, keeps it off. The setting is read once per process. For
+WindowServer it goes in the user's `nvrm610.conf` block, like the mapping
+profile below; remove it and reboot to restore the default. The mapping profile
+and statistics variables only take effect while this switch is on.
+
 ## Controlled comparison
 
 For a non-root test process, set these before launch:
 
 ```sh
-NVMTL_PROCESS_ENV=1 NVMTL_P010_MAPPING_PROFILE=pool-ring NVMTL_P010_MAPPING_STATS=1 <program>
+NVMTL_PROCESS_ENV=1 NVMTL_P010_ASYNC=1 NVMTL_P010_MAPPING_PROFILE=pool-ring NVMTL_P010_MAPPING_STATS=1 <program>
 ```
 
 The production plugin deliberately drops inherited driver variables from
@@ -33,6 +50,7 @@ put the settings in the user's `nvrm610.conf` block, and remove them when the
 capture ends:
 
 ```text
+NVMTL_P010_ASYNC=1
 NVMTL_P010_MAPPING_PROFILE=pool-ring
 NVMTL_P010_MAPPING_STATS=kernel
 ```

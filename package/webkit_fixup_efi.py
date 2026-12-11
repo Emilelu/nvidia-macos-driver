@@ -196,7 +196,7 @@ def prepare(oc, payload):
                 and '..' not in Path(bundle_path).parts, 'Unsafe Kernel/Add bundle path')
         bundle = oc/'Kexts'/bundle_path
         no_links(bundle)
-        # Read identifiers from the bundles so renamed kexts are still recognized.
+        # Match the actual bundle identifier, including renamed Lilu bundles.
         plain(bundle/'Contents/Info.plist')
         info = plistlib.loads((bundle/'Contents/Info.plist').read_bytes())
         identifier = info.get('CFBundleIdentifier')

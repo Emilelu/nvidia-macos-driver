@@ -64,6 +64,7 @@ P010_HELPERS = [
     extract_function(OBJECTS, "static void nvmtl_p010_note_queued("),
     extract_function(OBJECTS, "static nvmtl_p010_upload_result nvmtl_p010_upload_locked("),
     extract_function(OBJECTS, "static void nvmtl_p010_trace_binding("),
+    extract_function(OBJECTS, "static BOOL nvmtl_p010_async_enabled("),
     extract_function(OBJECTS, "static nvmtl_p010_upload_result nvmtl_upload_p010_binding("),
 ]
 P010_HOST_IMPORT_CAP = next(
@@ -81,9 +82,9 @@ frame_lease_release = extract_function(OBJECTS, "static void nvmtl_p010_source_l
 direct_route_pos = binding.find("nvmtl_upload_p010_binding(cb, t)")
 legacy_route_pos = binding.find("nvmtl_upload_biplanar_pair(cb, r)")
 if direct_route_pos < 0 or legacy_route_pos <= direct_route_pos:
-    raise AssertionError("a safe direct-path refusal must reach the GeekAudio paired fallback")
+    raise AssertionError("a safe direct-path refusal must reach the paired fallback")
 if "nvmtl_vk_image_write_host_pair_traced" not in legacy_pair_upload:
-    raise AssertionError("GeekAudio's existing paired upload must retain its traced host-pair API")
+    raise AssertionError("the existing paired upload must retain its traced host-pair API")
 
 fixture = r'''
 #import <Foundation/Foundation.h>
@@ -157,8 +158,10 @@ static void IOSurfaceIncrementUseCount(IOSurfaceRef s) {
     if (s->mutate_seed_on_increment) { s->seed++; s->mutate_seed_on_increment=0; }
 }
 static void IOSurfaceDecrementUseCount(IOSurfaceRef s) { assert(s->use_count > 0); s->use_count--; }
+static unsigned marker_lookups;
 static CFTypeRef IOSurfaceCopyValue(IOSurfaceRef s, CFStringRef key) {
     (void)key;
+    marker_lookups++;
     return s->marker_present ? (CFTypeRef)&s->marker_number : NULL;
 }
 static size_t nvmtl_vk_host_import_align(void) { return host_import_alignment; }
@@ -526,6 +529,24 @@ int main(int argc, char **argv) { @autoreleasepool {
         puts("P010 surface-in CPU flag: PASS");
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "--async-off")) {
+        assert(!nvmtl_p010_async_enabled());
+        Surface off_surface=make_surface(); mark_pool_frame(&off_surface);
+        NVMTLTexture *off_y=make_texture(&off_surface,0,MTLPixelFormatR16Unorm,MTLTextureUsageShaderRead);
+        NVMTLTexture *off_uv=make_texture(&off_surface,1,MTLPixelFormatRG16Unorm,MTLTextureUsageShaderRead);
+        off_y->_biplanarCompanion=off_uv; off_uv->_biplanarCompanion=off_y;
+        NVMTLCommandBuffer *off_cb=[NVMTLCommandBuffer new]; reset_counts();
+        nvmtl_surface_in_for_cb(off_cb,off_y);
+        assert(direct_uploads==0 && async_uploads==0 && mapping_requests==0 && legacy_pair_uploads==1);
+        assert(off_surface.use_count==0 && marker_lookups==0);
+        Surface batch_surface=make_surface(); mark_pool_frame(&batch_surface);
+        NVMTLTexture *batch_y=make_texture(&batch_surface,0,MTLPixelFormatR16Unorm,MTLTextureUsageShaderRead);
+        reset_counts(); nvmtl_surface_in_for_cb(off_cb,batch_y);
+        assert(direct_uploads==0 && async_uploads==0 && sync_uploads==0 && [off_cb->_surfInPending containsObject:batch_y]);
+        puts("P010 async upload default off: PASS");
+        return 0;
+    }
+    assert(nvmtl_p010_async_enabled());
     assert(nvmtl_surfin_import());  // default keeps imported surface-in enabled
     // The production cache-pair helper must link only the matching P010 plane.
     Surface surface=make_surface();
@@ -747,6 +768,16 @@ int main(int argc, char **argv) { @autoreleasepool {
     nvmtl_surface_in_for_cb(cb,writable);
     assert(async_uploads==0 && sync_uploads==0 && [cb->_surfInPending containsObject:writable]);
     assert(writable->_i.layout==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    Surface unmarked_surface=make_surface(); unmarked_surface.marker_present=0;
+    marker_lookups=0;
+    for (unsigned i=0;i<256;i++) assert(!nvmtl_p010_pool_marker_matches(&unmarked_surface,unmarked_surface.seed));
+    assert(marker_lookups>=64 && marker_lookups<=100);
+    Surface late_marked_surface=make_surface(); mark_pool_frame(&late_marked_surface);
+    unsigned late_tries=0;
+    while(!nvmtl_p010_pool_marker_matches(&late_marked_surface,late_marked_surface.seed)) assert(++late_tries<=8);
+    marker_lookups=0;
+    for (unsigned i=0;i<16;i++) assert(nvmtl_p010_pool_marker_matches(&late_marked_surface,late_marked_surface.seed));
+    assert(marker_lookups==16);
     puts("P010 surface binding gates: PASS");
 } }
 '''
@@ -844,5 +875,8 @@ with tempfile.TemporaryDirectory() as temporary:
     test_env = os.environ.copy()
     test_env.pop("NVMTL_SURFIN_UPLOAD", None)
     test_env.pop("NVMTL_SURFIN_BATCH", None)
+    test_env.pop("NVMTL_P010_ASYNC", None)
+    subprocess.run([str(executable), "--async-off"], check=True, env=test_env)
+    test_env["NVMTL_P010_ASYNC"] = "1"
     subprocess.run([str(executable)], check=True, env=test_env)
     subprocess.run([str(executable), "--cpu-gate"], check=True, env=test_env)

@@ -1,5 +1,7 @@
 # NullMoth NVIDIA Driver for macOS — NVK fork
 
+English · [Tiếng Việt](README.vi.md) · [简体中文](README.zh-CN.md)
+
 Metal driver with native Zink OpenGL and Vulkan runtimes for **Intel macOS Sequoia 15.5+
 and Tahoe 26**, with **NVIDIA Turing or newer** GPUs (GTX 16, RTX 20–50,
 Quadro RTX). Based on [NullMoth's driver](https://github.com/nullmoth/nvidia-macos-driver).
@@ -159,6 +161,10 @@ rate, and edits the driver's settings in your own block of `nvrm610.conf` and
 boot-args, with a backup and rollback before every change. Download it from its
 [releases](https://github.com/xnpty/NVControl/releases/latest). NVControl is a
 separate app and is not part of the driver package.
+
+A **Simplified Chinese** edition by GeekAudio, which also adds an RTX benchmark, is
+available as [GeekAudio/NVControl](https://github.com/GeekAudio/NVControl)
+([releases](https://github.com/GeekAudio/NVControl/releases/latest)).
 
 ## Activity Monitor GPU usage
 

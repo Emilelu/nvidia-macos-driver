@@ -41,6 +41,7 @@ else
 fi
 mkdir -p "$OUT/logs"; OUT=$(cd "$OUT" && pwd)
 echo "revision $REV" > "$OUT/BUILD.txt"
+[ -z "${NM_FB_DEFS:-}" ] || echo "NVRMFB compile definitions: $NM_FB_DEFS" >> "$OUT/BUILD.txt"
 step() {   # <name> <command...>: run, log, stop on failure, record the last line of the log
   local n=$1; shift
   case " $STEPS " in *" $n "*) ;; *) return 0;; esac
