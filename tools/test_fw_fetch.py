@@ -161,8 +161,8 @@ check("the driver package URL and SHA-256 equal the ones dlss_fetch.sh pins", g(
 check("every firmware member the installer needs has a 64-hex pin",
       all(re.search(r"%s\)\s+echo [0-9a-f]{64};;" % re.escape(m), fw) for m in MEMBERS))
 inst = open(ROOT + "/package/install.sh").read()
-check("install.sh passes a driver package found by the 1401 apps (NULLMOTH_FW_RUN) to the fetcher",
-      'local_run=${NULLMOTH_FW_RUN:-}' in inst and '${local_run:+--run "$local_run"}' in inst)
-check("install.sh gets the firmware before it changes anything (before the backup directory is made)",
-      inst.index('"$HERE/fw_fetch.sh"') < inst.index('BK=$(mktemp -d "/Library/NullMoth/backup-') and 'ditto "$FWSRC" "$FW"' in inst)
+check("install.sh installs the firmware bundled in the complete package",
+      'ditto "$HERE/Users/Shared/nvfw" "$FW"' in inst)
+check("install.sh does not require an external firmware fetcher for a complete package",
+      '"$HERE/fw_fetch.sh"' not in inst)
 sys.exit(1 if fails else 0)
