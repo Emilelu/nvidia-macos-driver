@@ -62,9 +62,10 @@ trap 'exit 1' HUP INT TERM
 fail() {
   echo "   STOP: $*" >&2
   echo "   The GPU firmware comes from NVIDIA's own driver package and is not part of this download." >&2
-  echo "   To supply it by hand: download $URL_RUN (SHA-256 $SHA_RUN)." >&2
-  echo "   Put NVIDIA-Linux-x86_64-$VER.run in Downloads, on a USB stick, or next to pkgroot." >&2
-  echo "   You can also pass --run FILE directly to this helper." >&2
+  echo "   To supply it by hand: download $URL_RUN on any computer" >&2
+  echo "   (SHA-256 $SHA_RUN), put it in this Mac's Downloads folder, on a USB stick," >&2
+  echo "   or next to this installer as NVIDIA-Linux-x86_64-$VER.run, and run the installer again." >&2
+  echo "   The 1401 stick already carries it in its NullMoth folder. Nothing on this Mac was changed." >&2
   rm -rf "$DEST/nvidia" 2>/dev/null
   exit 1
 }
@@ -106,7 +107,7 @@ if [ -n "$RUN" ]; then
   [ -f "$RUN" ] || fail "$RUN does not exist"
   cp "$RUN" "$T/driver.run" || fail "cannot read $RUN"
 else
-  echo "   Downloading NVIDIA's $VER driver package (about 550 MB) for the GPU firmware / 正在从 NVIDIA 下载显卡固件所需的驱动归档（约 550 MB）"
+  echo "   downloading NVIDIA's $VER driver package (about 550 MB) to read the GPU firmware from it"
   # resumed where it stopped, up to eight times: a slow or dropping network finishes instead of restarting at 0
   ok=0
   # a progress line every 15 s: the download is silent otherwise, and the 1401 Mac app sat on "installing" for

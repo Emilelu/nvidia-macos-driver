@@ -16,11 +16,6 @@ Double-click `Install.command`, or run from this folder:
 sudo ./install.sh
 ```
 
-The installer reuses NVIDIA 620.70.06 firmware when the installed files match
-their checksums. On a fresh install it can fetch NVIDIA's driver archive and
-extract the firmware. For an offline install, place
-`NVIDIA-Linux-x86_64-620.70.06.run` next to the extracted `pkgroot` folder.
-
 The installer asks for its language first (English, 中文, Tiếng Việt; Enter keeps
 English). Skip the question with `--lang=en|zh|vi` or `NULLMOTH_LANG`; runs without
 a terminal use English. Only `install.sh` is translated.

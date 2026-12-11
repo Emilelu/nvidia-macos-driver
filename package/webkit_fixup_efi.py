@@ -205,7 +205,7 @@ def prepare(oc, payload):
                         and (not entry.get('MaxKernel') or version(entry['MaxKernel']) >= version(MIN_KERNEL)))
             require(not overlaps,
                     'WhateverXe and NVWebKitFixup conflict in this boot profile. Keep the WebKit helper disabled '
-                    'or use separate boot profiles. 此启动配置的 WhateverXe 与 NVWebKitFixup 冲突，请停用后者或分开配置。')
+                    'or use separate boot profiles.')
         if identifier == 'as.vit9696.Lilu':
             require(entry.get('Arch', 'Any') in ('Any', 'x86_64'), 'Lilu is not enabled for x86_64')
             require(version(info['CFBundleVersion']) >= (1, 7, 2), 'Lilu 1.7.2 or later is required')

@@ -21,7 +21,7 @@ esac
 while [ "$#" != 0 ]; do
   case "$1" in
     --payload)
-      [ "$#" -ge 2 ] && [ -d "$2" ] || { echo "STOP: --payload 后必须是已存在的软件包目录" >&2; exit 2; }
+      [ "$#" -ge 2 ] && [ -d "$2" ] || { echo "STOP: --payload requires an existing package directory" >&2; exit 2; }
       HERE=$(cd "$2" && pwd) || exit 2; shift 2;;
     --lang=en|--lang=zh|--lang=vi) LANG_CHOICE=${1#*=}; shift;;
     --dlss=wine) DLSS_CHOICE=wine; shift;;
@@ -37,7 +37,7 @@ while [ "$#" != 0 ]; do
     --amd-panel=no) AMD_PANEL_CHOICE=no; shift;;
     --webkit-fixup=manual|--webkit-fixup=auto|--webkit-fixup=skip) WEBKIT_CHOICE=${1#*=}; shift;;
     --efi-target)
-      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "STOP: --efi-target 后必须是 diskXsY 或已挂载的 EFI/OC 路径" >&2; exit 2; }
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "STOP: --efi-target requires diskXsY or a mounted EFI/OC path" >&2; exit 2; }
       EFI_TARGET=$2; shift 2;;
     *) echo "STOP: expected --payload directory, --lang=en|zh|vi, --intel-panel=yes|no, --amd-panel=yes|no, --audio=yes|no, --dlss=yes|no|wine, --local-ai=yes|no, --webkit-fixup=manual|auto|skip or --efi-target target" >&2; exit 2;;
   esac
@@ -647,19 +647,6 @@ if printf '%s\n' "$SIPS" | grep -q 'status: enabled\.' || printf '%s\n' "$SIPS" 
   die "$(msg SIP_PROTECTING)"
 fi
 
-FWSRC="$HERE/Users/Shared/nvfw"
-if [ ! -d "$FWSRC" ]; then
-  [ -x "$HERE/fw_fetch.sh" ] || die "$(msg FW_FETCH_MISSING)"
-  local_run=${NULLMOTH_FW_RUN:-}
-  if [ -z "$local_run" ] && [ -f "$SOURCE_PACKAGE/../NVIDIA-Linux-x86_64-620.70.06.run" ]; then
-    local_run="$SOURCE_PACKAGE/../NVIDIA-Linux-x86_64-620.70.06.run"
-  fi
-  mkdir -m 700 "$T/fw" &&
-    "$HERE/fw_fetch.sh" --dest "$T/fw" --installed "$FW" ${local_run:+--run "$local_run"} ||
-    die "$(msg FIRMWARE_UNAVAILABLE)"
-  FWSRC="$T/fw"
-fi
-
 BK=$(mktemp -d "/Library/NullMoth/backup-$(date +%Y%m%d-%H%M%S).XXXXXX") && [ -n "$BK" ] && [ -d "$BK" ] || die "$(msg BACKUP_DIR_FAILED)"
 [ "${CHECK:-0}" = 1 ] || printf 'bk=%s\n' "$BK" >> "$LOCKDIR/owner" || die "$(msg GUARD_BACKUP_UNRECORDED)"
 step "$(msg STEP_BACKUP "$BK")"
@@ -754,7 +741,7 @@ if [ -d "$EXT/NMXGPU.kext" ] && [ -d /Library/NullMoth/gpu-userland ]; then
   ditto /Library/NullMoth/gpu-userland "$GB/nvmtl" || die "$(msg COPY_GPU_USERLAND_RESTORE "$BK")"
 fi
 cp "$HERE/Library/GPUBundles/nvmtl-allow.txt" "$GB/" || die "$(msg COPY_ALLOW_LIST_FAILED)"
-ditto "$FWSRC" "$FW" || die "$(msg COPY_FIRMWARE_FAILED)"
+ditto "$HERE/Users/Shared/nvfw" "$FW" || die "$(msg COPY_FIRMWARE_FAILED)"
 chown -R root:wheel "$FW" && chmod -R go-w,a+rX "$FW" || die "$(msg FW_PERMS_FAILED)"
 # nothing reads the old location any more; leaving it behind leaves a writable folder with our name on it
 rm -rf "$FWOLD" 2>/dev/null || true
@@ -1114,7 +1101,6 @@ fi
 # This runs after the driver transaction. EFI failures retain the working driver.
 webkit_manual() {
   echo "   $(msg WEBKIT_MANUAL_TITLE)"
-  echo "   $(msg WEBKIT_WHATEVER)"
   echo "   $(msg WEBKIT_KEXT "$SOURCE_PACKAGE/Optional/NVWebKitFixup/NVWebKitFixup.kext")"
   echo "   $(msg WEBKIT_MANUAL_1)"
   echo "   $(msg WEBKIT_MANUAL_2)"

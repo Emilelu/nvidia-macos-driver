@@ -30,7 +30,7 @@ behavior.
 | Buffered GPU display copy | Upstream implementation and disabled build default. `nvrmfbcopyflip=1` selects buffered presentation while GPU copy remains unavailable unless the build explicitly enables `NVRM_COPY_GPU_DEFAULT`. |
 | NMXAudio display audio | Upstream optional NMXAudio 1.0.2 payload, display audio endpoints, stereo volume/balance controls and localized names. |
 | CUDA System Information | Upstream Graphics/Displays layout without injected PCI placeholder data. |
-| Installer language framework | Upstream `en`, `zh` and `vi` message framework, `--lang` selection and integrity coverage. |
+| Installer and package layout | Upstream installer, `en`/`zh`/`vi` language framework, source selection, firmware payload, optional components, verification and rollback. No GeekAudio installer delta. |
 | HEVC bit-reader concurrency | Upstream per-SPS, per-PPS and per-slice parser state. |
 
 ### Upstream supplies part of the implementation
@@ -39,8 +39,8 @@ behavior.
 | --- | --- |
 | External display brightness | Adopt upstream DDC transport and its 140 ms ordinary reply path. Retain the GeekAudio 40 ms fast read for a confirmed connected sink and the generation guard that invalidates stale replies after a monitor change. |
 | Shared host-page leases | Upstream restores the lease table used by `NVMTL_HOST_PAGES_SHARE=1`, while its IOSurface callers remain unwired. Keep the per-texture bounded host cache active and retain the lease test as an upstream coverage gap. |
-| NMXAudio installation policy | Adopt upstream NMXAudio code and payload. Retain GeekAudio's opt-in marker so updates replace only a driver-managed audio component and leave an independent installation untouched. |
-| Installer localization | Adopt the upstream language framework and safety fixes. Retain GeekAudio firmware acquisition, offline `.run` reuse, WhateverXe conflict warning, audio management and optional component packaging. |
+| NMXAudio installation policy | Use the upstream NMXAudio 1.0.2 build, optional payload, installer choice, update handling and rollback. |
+| Installer localization | Use the upstream installer, language framework, firmware payload and safety fixes unchanged. |
 | Sandboxed video allow list | Adopt upstream packaging and retain `QQLive` beside the upstream `Stremio` default. |
 
 ### GeekAudio behavior retained without an upstream equivalent
@@ -48,10 +48,8 @@ behavior.
 - The fast external-brightness path and sink-generation protection remain.
 - The optional `Display-Brightness-Sync` user agent remains in the package.
 - The default sandboxed decoder list continues to include Tencent Video (`QQLive`).
-- Firmware reuse, offline package discovery and the pinned upstream
-  `NVIDIA-Linux-x86_64-620.70.06.run` extraction policy remain.
-- The explicit WhateverXe and NVWebKitFixup boot-profile warning remains.
-- Driver-managed NMXAudio ownership and rollback markers remain.
+- The QQLive entry beside upstream Stremio remains in the sandboxed decoder
+  default.
 
 The merge keeps upstream `plugin/nvmtl_import_cache.h` and its table tests.
 The adopted `nvmtl_vk.c` includes the header, while the IOSurface caller gap
