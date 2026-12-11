@@ -38,7 +38,9 @@ class StagePackage(unittest.TestCase):
         self.build = self.root / "built outputs"
         self.build.mkdir()
         self.calls = []
-        for name in ("install.sh", "uninstall.sh", "nullmoth-runtime-check.sh", "nullmoth-runtime-check"):
+        for name in ("Install.command", "Uninstall.command", "Verify.command",
+                     "install.sh", "uninstall.sh", "sums_complete.sh", "ai_install.sh",
+                     "nullmoth-runtime-check.sh", "nullmoth-runtime-check"):
             self.put(self.base / name, b"upstream tool: " + name.encode())
         self.put(self.base / "VERSION", b"1.14.7\n")
         self.put(self.base / "Users/Shared/nvfw/firmware.bin", b"firmware")
@@ -212,7 +214,7 @@ class StagePackage(unittest.TestCase):
         elif tool == "codesign":
             if args[1] == "--force":
                 self.assertEqual(args[1:6], ("--force", "--sign", "-", "--timestamp=none", args[5]))
-                self.assertTrue(Path(args[5]).is_dir())
+                self.assertTrue(Path(args[5]).exists())
             else:
                 self.assertEqual(args[1:3], ("--verify", "--strict"))
                 target = Path(args[3])
@@ -258,9 +260,10 @@ class StagePackage(unittest.TestCase):
     def test_pr_outputs_omit_legacy_compiler_and_preserve_unchanged_inputs(self):
         self.stage()
         self.assert_unchanged()
-        for name in ("uninstall.sh", "nullmoth-runtime-check.sh", "nullmoth-runtime-check", "VERSION"):
+        for name in ("install.sh", "uninstall.sh", "nullmoth-runtime-check.sh", "nullmoth-runtime-check", "VERSION"):
             self.assertEqual((self.output / name).read_bytes(), (self.base / name).read_bytes())
-        self.assertEqual((self.output / "install.sh").read_bytes(), (self.base / "install.sh").read_bytes())
+        for name in ("sums_complete.sh", "ai_install.sh"):
+            self.assertEqual((self.output / name).read_bytes(), (ROOT / "package" / name).read_bytes())
         self.assertFalse((self.output / "Library/GPUBundles/NVIDIAShared.bundle").exists())
         self.assertEqual((self.output / STAGE.PLUGIN / "Contents/MacOS/NVMTLDriver").read_bytes(), b"new plugin")
         self.assertEqual((self.output / STAGE.BUNDLED_TRANSLATOR).read_bytes(),
@@ -273,6 +276,35 @@ class StagePackage(unittest.TestCase):
             self.assertEqual((self.output / relative / "Contents/MacOS/NVAccel").read_bytes(), b"upstream binary")
             self.assert_manifest(self.output / relative.parent)
         self.assert_manifest(self.output)
+
+    def test_matched_nvk_loader_and_boost_replace_runtime_inputs(self):
+        old_loader = self.put(self.base / STAGE.RUNTIME / "libvulkan.1.4.362.dylib", b"old loader")
+        loader_link = self.base / STAGE.VULKAN_LOADER
+        loader_link.parent.mkdir(parents=True, exist_ok=True)
+        loader_link.symlink_to(old_loader.name)
+        self.put(self.base / (str(STAGE.NVK) + ".syms"), b"old symbols")
+        nvk = self.put(self.build / "libvulkan_nouveau.dylib", b"matched NVK")
+        loader = self.put(self.build / "libvulkan.1.dylib", b"matched loader")
+        boost = self.put(self.build / "nvmtl-boost", b"matched boost")
+        self.args.nvk = nvk
+        self.args.vulkan_loader = loader
+        self.args.boost = boost
+        self.seal_base()
+        self.stage()
+
+        self.assertEqual((self.output / STAGE.NVK).read_bytes(), nvk.read_bytes())
+        self.assertFalse((self.output / (str(STAGE.NVK) + ".syms")).exists())
+        self.assertTrue((self.output / STAGE.VULKAN_LOADER).is_file())
+        self.assertFalse((self.output / STAGE.VULKAN_LOADER).is_symlink())
+        self.assertEqual((self.output / STAGE.VULKAN_LOADER).read_bytes(), loader.read_bytes())
+        self.assertFalse((self.output / STAGE.RUNTIME / old_loader.name).exists())
+        self.assertEqual((self.output / STAGE.BOOST).read_bytes(), boost.read_bytes())
+        self.assertEqual((self.output / STAGE.BOOST.parent / "boost_daemon.sh").read_bytes(),
+                         (ROOT / "package/boost_daemon.sh").read_bytes())
+        self.assertEqual((self.output / STAGE.BOOST.parent / "README.md").read_bytes(),
+                         (ROOT / "docs/GPU-BOOST.md").read_bytes())
+        self.assert_manifest(self.output)
+        self.assert_unchanged()
 
     def test_optional_tahoe_accelerator_replaces_whole_bundle_and_preserves_sequoia(self):
         self.args.accel_26 = self.make_bundle(self.build / "26/NVAccel.kext", "NVAccel", b"Tahoe accelerator")

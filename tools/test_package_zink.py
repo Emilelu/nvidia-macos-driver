@@ -41,7 +41,7 @@ class PackageZinkTests(unittest.TestCase):
         for major in ('15', '26'):
             self.bundle(self.base / 'Library/NullMoth/kexts' / major / 'NVAccel.kext', 'NVAccel')
         self.bundle(self.base / 'Library/GPUBundles/NVMTLDriver.bundle', 'NVMTLDriver')
-        for name in ('libvulkan_nouveau.dylib', 'libvulkan.1.4.362.dylib'):
+        for name in ('libvulkan_nouveau.dylib', 'libvulkan.1.dylib'):
             self.put(self.base / pkg.BASE_RUNTIME / name, b'base runtime')
         self.put(self.base / pkg.BASE_RUNTIME / 'nvk_icd.json', json.dumps({'ICD': {'library_path': '/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib'}}).encode())
         wine = self.base / pkg.BASE_RUNTIME / 'wine'
@@ -304,6 +304,12 @@ class PackageZinkTests(unittest.TestCase):
             self.assertEqual(sha, pkg.base_tools.digest(self.out/'Library/NullMoth/kexts'/major/'NVAccel.kext/Contents/MacOS/NVAccel'))
         for command in ('Install.command', 'Verify.command', 'Uninstall.command'):
             self.assertTrue((self.out / command).stat().st_mode & 0o111)
+            self.assertEqual((self.out / command).read_bytes(), (ROOT / 'package' / command).read_bytes())
+        for name in ('install.sh', 'uninstall.sh', 'sums_complete.sh', 'ai_install.sh'):
+            self.assertEqual((self.out / name).read_bytes(), (ROOT / 'package' / name).read_bytes())
+        for language in ('en.sh', 'zh.sh', 'vi.sh'):
+            self.assertEqual((self.out / 'lang' / language).read_bytes(),
+                             (ROOT / 'package/lang' / language).read_bytes())
         self.assertEqual(
             (self.out / 'Users/Shared/nvfw/nvidia/620.70.06/gsp_tu10x.bin').read_bytes(),
             b'firmware',
@@ -534,7 +540,7 @@ class PackageZinkTests(unittest.TestCase):
         self.stage(native_gld=True)
         self.unchanged()
 
-    def test_installer_command_passes_payload_flag_and_preserves_spaces(self):
+    def test_upstream_installer_command_passes_payload_flag_and_preserves_spaces(self):
         # Execute the actual wrapper with a harmless installer and simulated
         # root identity. This never invokes sudo or modifies system paths.
         folder = self.root / 'installer with spaces'
