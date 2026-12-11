@@ -71,7 +71,7 @@ printf 'INTEL=%s AUDIO=%s\\n' "$INTEL_PANEL_CHOICE" "$AUDIO_CHOICE"
 
     def test_prompt_explains_native_and_wine_paths(self):
         text=self.invoke(answer='').stdout
-        for detail in ('native Mac games','MetalFX','750 MB','GPU kernels','2.5 GB','Wine/CrossOver','Wine/NVK','nvngx_dlss.dll'):
+        for detail in ('原生 Mac 游戏','MetalFX','750 MB','GPU 内核','2.5 GB','Wine/CrossOver','Wine/NVK','nvngx_dlss.dll'):
             self.assertIn(detail.lower(),text.lower())
 
     def test_installer_runs_choice_only_in_covered_private_payload(self):
@@ -134,22 +134,22 @@ step() { printf 'STEP %s\\n' "$*"; }
     def test_packaged_manifest_reaches_prompt_and_fetch(self):
         result,called=self.invoke(answer='y')
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-        self.assertIn('Install/update native MetalFX DLSS? [y/N]',result.stdout)
+        self.assertIn('是否安装或更新原生 MetalFX DLSS？[y/N]',result.stdout)
         self.assertEqual(called,'--yes\n')
-        self.assertNotIn('does not cover',result.stdout)
+        self.assertNotIn('SHA256SUMS 未覆盖 DLSS 安装步骤',result.stdout)
 
     def test_declining_keeps_default_no(self):
         result,called=self.invoke(answer='')
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertIn('[y/N]',result.stdout)
-        self.assertIn('existing DLSS files are kept',result.stdout)
+        self.assertIn('保留现有 DLSS 文件',result.stdout)
         self.assertIsNone(called)
 
     def test_noninteractive_defaults_to_no(self):
         result,called=self.invoke()
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertNotIn('[y/N]',result.stdout)
-        self.assertIn('existing DLSS files are kept',result.stdout)
+        self.assertIn('保留现有 DLSS 文件',result.stdout)
         self.assertIsNone(called)
 
     def test_explicit_yes_and_no_with_packaged_manifest(self):
@@ -179,7 +179,7 @@ step() { printf 'STEP %s\\n' "$*"; }
             with self.subTest(helper=name):
                 result,called=self.invoke('--dlss=yes',missing=name)
                 self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-                self.assertIn('does not cover the DLSS step',result.stdout)
+                self.assertIn('SHA256SUMS 未覆盖 DLSS 安装步骤',result.stdout)
                 self.assertNotIn('[y/N]',result.stdout)
                 self.assertIsNone(called)
 
@@ -188,7 +188,7 @@ step() { printf 'STEP %s\\n' "$*"; }
             with self.subTest(helper=name):
                 result,called=self.invoke('--dlss=yes',missing=name,spoof=True)
                 self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-                self.assertIn('does not cover the DLSS step',result.stdout)
+                self.assertIn('SHA256SUMS 未覆盖 DLSS 安装步骤',result.stdout)
                 self.assertIsNone(called)
 
 if __name__=='__main__':unittest.main()
