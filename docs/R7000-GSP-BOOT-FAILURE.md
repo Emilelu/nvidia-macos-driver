@@ -32,3 +32,22 @@ The GSP RISC-V core never goes active and no mailbox message arrives.
 - Next things to check in RM's GSP boot: WPR2 placement (0x1ffffe00 looks low for a 4 GB part), whether
   the display engine must be stopped before `kgspBootGspRm`, and whether MSI is actually delivered to
   the GSP (IRQSTAT stays 0).
+
+## Root cause (2026-12-12 16:20)
+
+Turing (TU10x/TU11x) GSP boot is not a plain Falcon boot: RM must run
+**VBIOS FWSEC-FRTS (WPR2 carve) -> SEC2 Booter Load (fuse-patched) -> RISC-V bootloader -> gsp_tu10x.bin -> split-RM**.
+If the SEC2 Booter Load never runs (or the booter ucode is not found), the GSP core stays in reset:
+Falcon CPUCTL HALTED, RISC-V CPUCTL 0, MAILBOX0/1 do not retain the LibOS args — exactly the regdump above.
+
+External confirmation on the same machine class (TU117, Lenovo subsystem 3a43):
+https://github.com/nvdriver/nvdriver/issues/74 — "TU117 (GTX 1650 Ti Mobile): GSP-RM never starts — Turing boot path has no SEC2 Booter Load".
+The fix there was to add `nvidia/tu116/gsp/booter_load-580.bin` / `booter_unload-580.bin` and run the SEC2 Booter Load.
+
+Our RM build does contain the booter bindata (`___kgspGetBinArchiveBooterLoadUcode_TU116` and friends in libnvkernel.a),
+so the next step is instrumentation of `kgspBootstrap_TU102` (kernel_gsp_tu102.c):
+- log `kgspGetFrtsSize_HAL()` and the `kvbiosExecuteFwsecFrtsCmd_HAL()` status (VBIOS access on this Hackintosh may fail);
+- log `kflcnResetIntoRiscv_HAL()` and `kgspProgramLibosBootArgsAddr_HAL()` results;
+- log `kgspExecuteBooterLoad_HAL()` status and the SEC2 mailbox0/1 values.
+
+That will tell whether the failure is VBIOS FWSEC, the booter ucode lookup, or the SEC2 boot itself.
