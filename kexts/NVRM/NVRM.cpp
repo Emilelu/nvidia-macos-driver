@@ -2715,7 +2715,13 @@ void NVRM::rtd3Prepare()
         }
     }
     fRtd3Lock = IOLockAlloc();
-    if (fRtd3Lock) fRtd3 = {1, NV_RTD3_ON, 1};
+    if (!fRtd3Lock) return;
+    // 2026-12-12: macOS does not evaluate _PR3 for this third-party driver, so the dGPU stays in D3cold. Call the
+    // power resource's _ON ourselves before any BAR0 access (PG00 on the R7000), then track the real state.
+    LOG("RTD3: calling %s._ON at start to power the dGPU", fRtd3Resource);
+    const bool onOk = rtd3Resource("_ON");
+    LOG("RTD3: _ON at start -> %s", onOk ? "ok" : "FAILED");
+    fRtd3 = {1, onOk ? NV_RTD3_ON : NV_RTD3_OFF, 1};
 }
 
 bool NVRM::rtd3Resource(const char *method)
