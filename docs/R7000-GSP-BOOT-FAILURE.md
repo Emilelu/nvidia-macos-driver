@@ -51,3 +51,21 @@ so the next step is instrumentation of `kgspBootstrap_TU102` (kernel_gsp_tu102.c
 - log `kgspExecuteBooterLoad_HAL()` status and the SEC2 mailbox0/1 values.
 
 That will tell whether the failure is VBIOS FWSEC, the booter ucode lookup, or the SEC2 boot itself.
+
+## Instrumentation to apply on the R7000 build (OGKM 620.70.06)
+
+File: `src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_tu102.c`, in `kgspBootstrap_TU102`:
+
+```c
+// before the FRTS block
+NV_PRINTF(LEVEL_ERROR, "R7000-GSP: frts size 0x%x\n", (unsigned)kgspGetFrtsSize_HAL(pGpu, pKernelGsp));
+// inside the if, after kflcnReset_HAL and after kvbiosExecuteFwsecFrtsCmd_HAL
+NV_PRINTF(LEVEL_ERROR, "R7000-GSP: falcon reset 0x%x\n", rst);
+NV_PRINTF(LEVEL_ERROR, "R7000-GSP: FWSEC-FRTS 0x%x\n", fw);
+// around kgspExecuteBooterLoad_HAL
+NV_PRINTF(LEVEL_ERROR, "R7000-GSP: booter load begin (mode %u, args 0x%llx, ucode %p)\n", ...);
+NV_PRINTF(LEVEL_ERROR, "R7000-GSP: booter load status 0x%x\n", status);
+```
+
+Rebuild with `build/build_rm620.sh` on the R7000 (isolated `~/nvbuild-work`), then `build_nvrm.sh`
+against the new `libnvkernel.a`. Boot 15 (独显直连) and read `log show --last boot | grep R7000-GSP`.
